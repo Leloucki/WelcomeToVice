@@ -107,6 +107,25 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The frame a guarded texture was last hashed in ([`texture_once`]).
+    hashed_frame: u64,
+}
+
+/// Whether a guarded texture hashed already in this frame, with no write
+/// seen since, is not hashed again at its turn (`VICTORY_TEXTURE_ONCE=1`;
+/// off by default; A/B-able): a texture is checked once by each submission
+/// that uses it, some 43 a frame, and at its turn (every eighth frame) each
+/// check hashed it; 32-36 MB hashed a frame, 2.4-2.9 found changed, none a
+/// change the guard had not seen (study `colab/mensagens`, 27/11 07:18).
+/// What it gives up: seeing a write through another view within the same
+/// frame, which may wait eight frames as it is.
+fn texture_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_some_and(|v| v == "1"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -791,11 +810,21 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             }
         }
     }
+    // A plane of a video (`movie_plane`): the list's own buffer holds it
+    // until its work on the card is done, taken from title memory when the
+    // list is submitted.
+    let movie = if movie_planes() && staging.movie_plane() {
+        let footprint = staging.footprints[0].Footprint;
+        let bytes = footprint.RowPitch as usize * staging.rows[0] as usize;
+        host().and_then(|host| list.upload(host, bytes as u64)).map(|(buffer, data)| (buffer, data as usize, bytes))
+    } else {
+        None
+    };
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
     // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    if movie.is_none() && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -839,13 +868,18 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_host(move || crate::texlate::whole(texture));
     }
     // The staging buffer lives as long as `staging`, which the deferred
-    // refresh below holds until the list is reset.
+    // refresh below holds until the list is reset; a video's plane comes out
+    // of the list's own buffer ([`HostList::upload`]: until then too).
+    let (source, base) = match &movie {
+        Some((buffer, ..)) => (buffer.clone(), 0),
+        None => (staging.buffer.clone(), staging.base),
+    };
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -858,14 +892,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                         d.MipLevels,
                         staging.footprints.len(),
                         staging.size,
-                        staging.base + footprint.Offset,
+                        base + footprint.Offset,
                         f.Width,
                         f.Height,
                         f.Depth,
                         f.RowPitch
                     )
                 },
-                (gpu + staging.base + footprint.Offset, len),
+                (gpu + base + footprint.Offset, len),
             );
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -878,17 +912,27 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+            pResource: unsafe { std::mem::transmute_copy(&source) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: staging.base + footprint.Offset,
+                    Offset: base + footprint.Offset,
                     ..*footprint
                 },
             },
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    if let Some((_, data, bytes)) = movie {
+        let (at, len) = staging.memory();
+        let plane = staging.clone();
+        let pitch = staging.footprints[0].Footprint.RowPitch as usize;
+        MOVIE_PLANES[0].fetch_add(1, Relaxed);
+        MOVIE_PLANES[1].fetch_add(bytes as u64, Relaxed);
+        list.defer_host_read(at, len, move || fill_plane(&plane.layout, at, len, data, bytes, pitch));
+        staging.uploaded.store(true, Relaxed);
+        return;
     }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
@@ -929,6 +973,59 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         // upload: its slots are made due again by the texture pass.
         if waiting {
             crate::descriptor::host::levels_waiting(staging.memory as u64);
+        }
+    });
+}
+
+/// Whether video planes go through a buffer of the list's own
+/// (`VICTORY_MOVIE_PLANES=1`; off by default).
+///
+/// The title's video decoder writes the planes of its frames (brightness and
+/// the two colours, linear R8 textures) over and over. Their staging buffer
+/// is one for all lists: the next frame's bytes went into it before the card
+/// had taken the last frame's, and the plane a check found changed was
+/// uploaded by the next list only. So the colours of one frame lay under the
+/// brightness of another, seen where the picture changes fast (the intro:
+/// blue and green patches, 28/11). After codec-d's 8cc31ab (cool_fox).
+pub(crate) fn movie_planes() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MOVIE_PLANES") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MOVIE_PLANES").is_some_and(|v| v == "1"))
+}
+
+/// Uploads of video planes since the start, and their bytes.
+pub(crate) static MOVIE_PLANES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Fills a list's own buffer (`dst`, `bytes` of it, rows of `pitch`) with a
+/// linear plane of title memory at `at` (`len` bytes).
+fn fill_plane(
+    layout: &victory_formats::texture::Layout,
+    at: usize,
+    len: usize,
+    dst: usize,
+    bytes: usize,
+    pitch: usize,
+) {
+    let _pin = crate::watch::title_memory_reading();
+    // SAFETY: the list's own buffer, alive until it is reset.
+    let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
+    let mip = &layout.mips[0];
+    if mip.offset == 0
+        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
+        && bytes <= len
+        && crate::host::read_into(at as *const u8, out)
+    {
+        return;
+    }
+    with_read(len, |read| {
+        crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+        if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+            out.fill(0);
+            once!("a video plane could not be copied into the list's own buffer: {error:?}");
         }
     });
 }
@@ -1231,6 +1328,25 @@ impl Staging {
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
+    /// Whether it is a plane of a video: one linear R8 level of 64 Ki texels
+    /// or more, whose bytes the title's decoder writes frame after frame.
+    /// (Other linear R8 textures so big go the same way: they are uploaded by
+    /// each list that samples them.)
+    fn movie_plane(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+        let desc = &self.layout.desc;
+        !self.on_demand
+            && desc.dimension == victory_formats::texture::Dimension::Tex2d
+            && desc.swizzle.0 == 0
+            && desc.depth == 1
+            && desc.mips == 1
+            && desc.samples == 1
+            && self.footprints.len() == 1
+            && self.footprints[0].Offset == 0
+            && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+            && u64::from(self.footprints[0].Footprint.Width) * u64::from(self.footprints[0].Footprint.Height) >= 64 << 10
+    }
+
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
@@ -1296,6 +1412,11 @@ impl Staging {
             if unwritten && !turn && !hot {
                 return 0;
             }
+            // ([`texture_once`]: its turn, hashed already in this frame.)
+            if unwritten && !hot && texture_once() && last.hashed_frame == frame {
+                return 0;
+            }
+            last.hashed_frame = frame;
             blind = unwritten;
         }
         // A change the guard did not see: hashed at every check for a while.
@@ -1571,6 +1692,8 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1592,6 +1715,8 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             take(len - WINDOW, WINDOW);
         }
     });
+    #[cfg(feature = "diagnostics")]
+    crate::texram::touched(crate::texram::Why::Print, true, (len.min(3 * WINDOW) >> 12) as u64, began.elapsed());
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
     u64::from_le_bytes(first) | 1
 }
@@ -1644,12 +1769,23 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest(read) == held
-    })
+    });
+    #[cfg(feature = "diagnostics")]
+    crate::texram::touched(crate::texram::Why::Same, same, (size >> 12) as u64, began.elapsed());
+    same
+}
+
+/// The textures that have a staging buffer now.
+pub(crate) fn staged_keys() -> std::collections::HashSet<usize> {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().map(|map| map.keys().copied().collect()).unwrap_or_default()
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -1740,7 +1876,14 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            #[cfg(feature = "diagnostics")]
+            let began = (!valid).then(std::time::Instant::now);
+            let here = valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte);
+            #[cfg(feature = "diagnostics")]
+            if let Some(began) = began {
+                crate::texram::touched(crate::texram::Why::Readable, here, 1, began.elapsed());
+            }
+            if here {
                 there += 1;
             } else if all {
                 return (there, of);

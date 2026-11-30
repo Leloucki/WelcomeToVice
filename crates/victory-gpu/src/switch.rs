@@ -26,13 +26,15 @@ macro_rules! toggled {
         #[cfg(feature = "diagnostics")]
         {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+            if let Some(on) = $crate::live::switch($name) {
+                on
+            } else { match BIT.get_or_init(|| match $crate::ab::bit($name) {
                 Some(bit) => Err(bit),
                 None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
-            }
+            } }
         }
         #[cfg(not(feature = "diagnostics"))]
         {
@@ -42,9 +44,46 @@ macro_rules! toggled {
     }};
 }
 
+/// A switch that is off unless its variable is `1`, read once; with
+/// `VICTORY_AB` naming it (diagnostics builds), on and off while the title
+/// runs. The menu holds none of these: for what is asked some 100,000 times a
+/// frame, where looking through what the menu has set would cost more than
+/// the switch is to gain.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! switched {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+        let on = ON.get_or_init(|| {
+            #[cfg(feature = "diagnostics")]
+            if let Some(bit) = $crate::ab::bit($name) {
+                return Err(bit);
+            }
+            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
+        });
+        match on {
+            Ok(on) => *on,
+            #[cfg(feature = "diagnostics")]
+            Err(bit) => $crate::ab::on(*bit),
+            #[cfg(not(feature = "diagnostics"))]
+            Err(_) => false,
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;
+
+    /// Off unless it is asked for.
+    #[cfg(windows)]
+    #[test]
+    fn a_switch_nobody_set_is_off() {
+        for _ in 0..2 {
+            assert!(!crate::switched!("VICTORY_NONE_SUCH_SWITCH"));
+        }
+    }
     use std::ffi::OsStr;
 
     #[test]

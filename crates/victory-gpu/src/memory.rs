@@ -62,9 +62,19 @@
 //! A packed structure is gone when title memory has no header of it any more
 //! (looked at over [`SWEEP`] frames); the pages it alone has are given back.
 //!
+//! With `VICTORY_MEMORY_IDLE=<frames>` (off by default) a page that was only
+//! ever named to be read (what the builder makes structures of: title memory
+//! has the same) is given back when nothing named it for so many frames and
+//! no structure a top level has lies in it. A shader that comes to it on its
+//! own has it again some frames later, and then it stays. (A run through the
+//! map to the city: 27,800 pages, 1.7 GB of the card's memory, 19,700 of them
+//! such.)
+//!
 //! shortcut: a page held for anything else is kept for the rest of the run.
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
+
+mod tiles;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -108,6 +118,12 @@ const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+/// Frames over which every page is looked at for being idle, and those a page
+/// a shader came to on its own stays at least.
+const IDLE_SWEEP: usize = 32;
+const STAYS: u64 = 300;
+/// Such pages at one time, with the card's own ray tracing.
+const STAYING: usize = 3072;
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -132,6 +148,11 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// The frame a dispatch last named it in, whether one that stores was
+    /// given it, and the frame it stays until.
+    named: u64,
+    stored: bool,
+    stays: u64,
 }
 
 /// A packed structure the builder came to.
@@ -158,6 +179,7 @@ struct Memory {
     /// Their numbers in the order they came, and where the sweep is.
     order: Vec<u64>,
     sweep: usize,
+    idle_sweep: usize,
     /// Windows of title memory itself ([`Memory::map`]).
     windows: usize,
     /// Packed structures the builder came to: the frame it last did.
@@ -165,8 +187,14 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
-    /// Places of pages that are free: the copy, the address in the arena.
-    free: Vec<(usize, usize)>,
+    /// Places of pages that are free: the copy, the address in the arena, the
+    /// frame since; with tiles ([`tiles`]) those of pages that pass and those of
+    /// pages that stay. Those without a tile apart.
+    free: [Vec<(usize, usize, u64)>; 2],
+    bare: Vec<(usize, usize)>,
+    tiles: tiles::Tiles,
+    /// The page that is mapped next is one that stays.
+    long: bool,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -178,6 +206,10 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Pages given back ([`Memory::idle`]), and what structures lie in (of
+    /// that frame).
+    given_back: std::collections::HashSet<u64>,
+    live: (u64, Vec<(u64, u64)>),
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -199,6 +231,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Pages given back, and such that came again.
+    idle: [u64; 2],
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -225,8 +259,9 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let directory = crate::shadow::by_address(entries as u64, bytes, None)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
+        directory.make_ours();
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
@@ -243,16 +278,22 @@ impl Memory {
             pages: HashMap::new(),
             order: Vec::new(),
             sweep: 0,
+            idle_sweep: 0,
             windows: 0,
             packed: HashMap::new(),
             packed_order: Vec::new(),
             packed_sweep: 0,
-            free: Vec::new(),
+            free: Default::default(),
+            bare: Vec::new(),
+            tiles: Default::default(),
+            long: false,
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            given_back: Default::default(),
+            live: (u64::MAX, Vec::new()),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -347,6 +388,7 @@ impl Memory {
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
+                        self.directory.1.note_write(entry as usize, 8);
                     }
                     at += PAGE;
                 }
@@ -354,17 +396,19 @@ impl Memory {
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                self.directory.1.note_write(self.entry(page) as usize, 8);
             }
             return true;
         }
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
+            if let Some(shadow) = crate::shadow::by_address(start, PAGE, None)
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                self.directory.1.note_write(self.entry(page) as usize, 8);
                 return true;
             }
             return false;
@@ -374,18 +418,78 @@ impl Memory {
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
-        if let Some((copy, at)) = self.free.pop() {
+        if let Some((copy, at)) = self.free_place() {
             self.hold(page, at, copy);
             return true;
         }
-        if !self.another() {
+        // (Places there are, but the card has no memory for them.)
+        if !self.bare.is_empty() || !self.another() {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some((copy, at)) = self.free_place() else {
             return false;
         };
         self.hold(page, at, copy);
         true
+    }
+
+    /// A free place, with a tile if the arenas have tiles.
+    fn free_place(&mut self) -> Option<(usize, usize)> {
+        let kind = usize::from(self.long && tiles::on());
+        if let Some((copy, at, _)) = self.free[kind].pop() {
+            return Some((copy, at));
+        }
+        let (copy, at) = self.bare.pop()?;
+        if !self.tiles.lay(copy, self.page_in(copy, at), kind == 1) {
+            self.bare.push((copy, at));
+            // (The card has no room: one of the other kind.)
+            return self.free[1 - kind].pop().map(|(copy, at, _)| (copy, at));
+        }
+        Some((copy, at))
+    }
+
+    /// The place `at` in the arena that is `copy` is free.
+    fn give_place(&mut self, copy: usize, at: usize) {
+        let kind = usize::from(tiles::on() && self.tiles.long(copy, self.page_in(copy, at)));
+        self.free[kind].push((copy, at, self.frame));
+    }
+
+    /// Which page of the arena that is `copy` lies at `at`.
+    fn page_in(&self, copy: usize, at: usize) -> u32 {
+        ((at as u64 - self.copies[copy].span().0) / PAGE) as u32
+    }
+
+    /// Free places keep their tiles for a while; past some of them the tiles
+    /// go, the highest first, so that the last heaps empty.
+    fn cool(&mut self) {
+        if !tiles::on() {
+            return;
+        }
+        self.tiles.settle(self.frame);
+        if !self.frame.is_multiple_of(30) {
+            return;
+        }
+        for kind in 0..2 {
+            if self.free[kind].len() <= tiles::WARM {
+                continue;
+            }
+            let mut keyed: Vec<(u32, (usize, usize, u64))> =
+                self.free[kind].iter().map(|&f| (self.tiles.tile(f.0, self.page_in(f.0, f.1)), f)).collect();
+            // (The lowest is taken first: the last.)
+            keyed.sort_unstable_by_key(|k| std::cmp::Reverse(k.0));
+            let most = (keyed.len() - tiles::WARM).min(tiles::AT_A_TIME);
+            let mut gone: Vec<(usize, u32)> = Vec::new();
+            self.free[kind].clear();
+            for (_, (copy, at, since)) in keyed {
+                if gone.len() < most && since + tiles::COLD <= self.frame {
+                    gone.push((copy, self.page_in(copy, at)));
+                    self.bare.push((copy, at));
+                } else {
+                    self.free[kind].push((copy, at, since));
+                }
+            }
+            self.tiles.lift(&mut gone, self.frame);
+        }
     }
 
     /// Another arena's pages.
@@ -393,20 +497,46 @@ impl Memory {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let reserved = if tiles::on() { tiles::Tiles::reserved(ARENA) } else { None };
+        let Some(n) = crate::shadow::by_address(at as u64, ARENA, reserved.clone()).and_then(|s| {
+            s.make_ours();
+            self.number(s)
+        }) else {
             return false;
         };
         self.arenas.push((n, at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        let pages = (ARENA / PAGE) as usize;
+        let places = (0..pages).rev().map(|i| (n, at + i * PAGE as usize));
+        match reserved {
+            Some(buffer) => {
+                self.tiles.arena(n, buffer, pages);
+                self.bare.extend(places);
+            }
+            None => self.free[0].extend(places.map(|(n, at)| (n, at, 0))),
+        }
         true
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.stats.idle[1] += u64::from(self.given_back.remove(&page));
+        let held = Held {
+            at,
+            copy,
+            taken: 0,
+            looked: u64::MAX,
+            born: self.frame,
+            owners: 0,
+            theirs: false,
+            named: self.frame,
+            stored: false,
+            stays: 0,
+        };
+        self.pages.insert(page, held);
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        self.directory.1.note_write(self.entry(page) as usize, 8);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -417,10 +547,12 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
+                let (copy, at) = (held.copy, held.at);
+                self.give_place(copy, at);
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                self.directory.1.note_write(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -435,19 +567,55 @@ impl Memory {
         }
     }
 
+    /// Whether `page` can be given back: see the module.
+    fn idle(&mut self, page: u64) -> bool {
+        let Some(after) = idle_after() else { return false };
+        let Some(h) = self.pages.get(&page) else { return false };
+        if h.stored || h.stays > self.frame || h.theirs || h.owners > 0 || h.named + after > self.frame {
+            return false;
+        }
+        if self.live.0 != self.frame {
+            self.live = (self.frame, crate::rt::live());
+        }
+        // (Sorted, joined.)
+        let (from, to) = (page * PAGE, (page + 1) * PAGE);
+        let n = self.live.1.partition_point(|l| l.1 <= from);
+        self.live.1.get(n).is_none_or(|l| l.0 >= to)
+    }
+
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
             if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+                self.bring(page, page + 1, false);
             } else {
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
                     break;
                 }
             }
+        }
+        let checked = if idle_after().is_some() { self.order.len().div_ceil(IDLE_SWEEP) } else { 0 };
+        for _ in 0..checked {
+            if self.order.is_empty() {
+                break;
+            }
+            self.idle_sweep = (self.idle_sweep + 1) % self.order.len();
+            let page = self.order[self.idle_sweep];
+            if !self.idle(page) {
+                continue;
+            }
+            if let Some(held) = self.pages.remove(&page) {
+                self.give_place(held.copy, held.at);
+                self.given_back.insert(page);
+                // SAFETY: an entry of the directory, under the mutex.
+                unsafe { self.entry(page).write_volatile(0) };
+                self.directory.1.note_write(self.entry(page) as usize, 8);
+                self.stats.idle[0] += 1;
+            }
+            self.order.swap_remove(self.idle_sweep);
         }
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
@@ -483,6 +651,7 @@ impl Memory {
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
+                self.directory.1.note_write(self.entry(page) as usize, 8);
             }
         }
     }
@@ -490,18 +659,29 @@ impl Memory {
     /// [`Memory::map`] of the pages of `[address, address + len)`, up to the
     /// first that is not the title's, and what the title wrote there since
     /// they were taken goes into the arenas.
-    fn ready(&mut self, address: u64, len: u64) {
+    /// `stores`: a dispatch that stores there.
+    fn ready(&mut self, address: u64, len: u64, stores: bool) {
         let first = address / PAGE;
         let mut end = first;
+        self.long = stores;
         while end * PAGE < address + len && self.map(end) {
             end += 1;
         }
-        self.bring(first, end);
+        self.long = false;
+        self.bring(first, end, true);
+        if stores {
+            for page in first..end {
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.stored = true;
+                }
+            }
+        }
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
-    /// where it wrote them.
-    fn bring(&mut self, first: u64, end: u64) {
+    /// where it wrote them. `named`: by a dispatch.
+    fn bring(&mut self, first: u64, end: u64, named: bool) {
+        self.tiles.map();
         // Once a frame: the builder names the same pages list after list.
         let frame = self.frame;
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
@@ -513,6 +693,9 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
             };
+            if named {
+                held.named = frame;
+            }
             if held.looked == frame {
                 continue;
             }
@@ -536,7 +719,11 @@ impl Memory {
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let changed = merge(&title, ours, never);
+                if changed > 0 {
+                    shadow.note_write(held.at + piece, PIECE);
+                }
+                self.stats.changed += changed as u64 * 4;
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -621,11 +808,15 @@ impl Memory {
         {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        self.long = true;
+        let found = self.free_place();
+        self.long = false;
+        let Some((copy, at)) = found else {
             return false;
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        self.directory.1.note_write(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -634,6 +825,7 @@ impl Memory {
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
+        self.tiles.map();
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
@@ -647,6 +839,7 @@ impl Memory {
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held.at + at, n);
+                shadow.note_write(held.at + at, n);
             }
             at += n;
         }
@@ -675,11 +868,22 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        // (With the card's own ray tracing no ray goes astray in structures
+        // that are not right, and the pages come and go: so many at a time.)
+        let staying = if idle_after().is_some() { Some(self.pages.values().filter(|h| h.stays > self.frame).count()) } else { None };
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            let had = self.given_back.contains(&page);
+            let room = match staying {
+                Some(staying) => staying + made < STAYING && made < 4 * FAULTS,
+                None => made < FAULTS && (had || self.faulted < FAULTS_ALL),
+            };
+            if room && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
-                self.faulted += 1;
-                self.bring(page, page + 1);
+                self.faulted += usize::from(!had);
+                self.bring(page, page + 1, true);
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.stays = self.frame + STAYS;
+                }
             }
         }
         self.stats.faults += pages.len() as u64;
@@ -717,7 +921,7 @@ impl Memory {
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
                 let page = word / PAGE;
-                self.bring(page, page + 1);
+                self.bring(page, page + 1, true);
             }
         }
     }
@@ -764,7 +968,8 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; {} pages dispatches may have stored in, {} of packed structures, {} that stay; \
+             {} given back and {} of such come again; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
@@ -781,6 +986,11 @@ impl Memory {
             self.packed.len(),
             s.micros as f64 / 1000.0 / frames,
             self.windows,
+            self.pages.values().filter(|h| h.stored).count(),
+            self.pages.values().filter(|h| h.owners > 0 || h.theirs).count(),
+            self.pages.values().filter(|h| h.stays > self.frame).count(),
+            s.idle[0],
+            s.idle[1],
             s.packed_bytes >> 10,
             s.gone,
             s.came[0],
@@ -789,8 +999,43 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        if tiles::on() {
+            let [calls, us, got, lost, refused] = std::mem::take(&mut self.tiles.stats);
+            tracing::info!(
+                "title memory by address, tiles (VICTORY_MEMORY_TILES=1): {} pages have one ({} of them free, {} places without), heaps {} MB: \
+                 {} of pages that pass ({} tiles taken), {} of pages that stay ({} taken); per frame {:.2} calls that map {:.3} ms, {:.1} pages got one, {:.1} lost theirs; {refused} turned down",
+                self.tiles.used,
+                self.free[0].len() + self.free[1].len(),
+                self.bare.len(),
+                self.tiles.heaps().2 >> 20,
+                self.tiles.heaps().0[0],
+                self.tiles.heaps().1[0],
+                self.tiles.heaps().0[1],
+                self.tiles.heaps().1[1],
+                calls as f64 / frames,
+                us as f64 / 1000.0 / frames,
+                got as f64 / frames,
+                lost as f64 / frames
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// `VICTORY_MEMORY_IDLE`: the frames after which a page only read is given
+/// back (60; 0: never), with the card's own ray tracing.
+fn idle_after() -> Option<u64> {
+    static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| {
+        // (Where structures lie is known by those the card has.)
+        if !crate::rt::on() {
+            return None;
+        }
+        match std::env::var("VICTORY_MEMORY_IDLE") {
+            Ok(v) => v.trim().parse::<u64>().ok().filter(|&n| n > 0).map(|n| n.max(30)),
+            Err(_) => Some(60),
+        }
+    })
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -914,6 +1159,7 @@ pub(crate) fn ready(
         m.refused.clear();
         m.take_faults();
         m.look_again();
+        m.cool();
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
@@ -926,7 +1172,8 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    let spare = |m: &Memory| m.free[0].len() + m.free[1].len() + m.bare.len();
+    while builds && spare(m) < SPARE && m.pages.len() + spare(m) < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -945,13 +1192,13 @@ pub(crate) fn ready(
         {
             let at = u64::from(c) | u64::from(high) << 32;
             if named(1, at) {
-                m.ready(at, 1);
+                m.ready(at, 1, builds);
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
             if named(1, at) {
-                m.ready(at, 1);
+                m.ready(at, 1, builds);
             }
         }
     }
@@ -968,6 +1215,7 @@ pub(crate) fn ready(
             // list is submitted ([`Memory::land`]).
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
+                m.long = true;
                 for page in at / PAGE..=(at + len - 1) / PAGE {
                     let new = m.copy_of(page).is_none();
                     if m.map(page)
@@ -977,7 +1225,8 @@ pub(crate) fn ready(
                         held.theirs = true;
                     }
                 }
-                m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
+                m.long = false;
+                m.bring(at / PAGE, (at + len - 1) / PAGE + 1, true);
             }
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1002,7 +1251,7 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                m.ready(at, BUILT, true);
                 came[1] += held(m).saturating_sub(before);
             }
         }
@@ -1012,12 +1261,12 @@ pub(crate) fn ready(
         let before = held(m);
         match crate::shadow::in_buffer(at, 1) {
             Some(_) => {
-                m.ready(at, 1);
+                m.ready(at, 1, false);
                 m.named_in_upload(at);
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
-                m.ready(at, if builds { VIEW } else { PAGE });
+                m.ready(at, if builds { VIEW } else { PAGE }, false);
                 came[2] += held(m).saturating_sub(before);
             }
         }
@@ -1025,6 +1274,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
+    m.tiles.map();
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
@@ -1063,11 +1313,19 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
-    Some(Ready {
+    let ready = Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
         base,
-    })
+    };
+    // The card's own structures follow what the builder writes and what
+    // programs walk (`rt.rs`).
+    if builds {
+        crate::rt::built(list, heap, base, ready.directory, ready.faults, written);
+    } else {
+        crate::rt::walked(addresses);
+    }
+    Some(ready)
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of

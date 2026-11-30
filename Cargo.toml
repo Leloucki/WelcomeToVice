@@ -77,3 +77,10 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# As `diag`, made in one piece (slow to build; with
+# `RUSTFLAGS="-C target-cpu=znver4"` for this PC's processor alone).
+[profile.diagx]
+inherits = "diag"
+lto = "fat"
+codegen-units = 1

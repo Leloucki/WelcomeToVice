@@ -688,6 +688,10 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(h) = &heap {
+            crate::vram::note(h, || "block of textures".into(), BLOCK);
+        }
         heap
     })?;
     let mut made: Option<ID3D12Resource> = None;

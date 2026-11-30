@@ -231,7 +231,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views);
     Ok(Translated {
         host,
         threads,
@@ -501,11 +501,19 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    #[cfg(feature = "diagnostics")]
+    if let Some(hash) = in_skip_set(p) {
+        return Some(hash);
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
+    // (The settings menu's word on a pass stands before the list's.)
+    if let Some(shader) = p.shaders.iter().find(|s| crate::host::menu::skips(&s.hash).is_some()) {
+        return crate::host::menu::skips(&shader.hash).filter(|left| *left).map(|_| shader.hash.as_str());
+    }
     if hashes.is_empty() {
         return None;
     }
@@ -513,6 +521,27 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+/// Diagnostics: `VICTORY_SKIP_SET=<file>`: the shaders whose hashes (the 16
+/// digits a line begins with) are in it are skipped too; `VICTORY_AB` switches
+/// that by this name. What a group of the title's passes costs, on the card
+/// and here: the picture is wrong meanwhile.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn in_skip_set(p: &Pipeline) -> Option<&str> {
+    static SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_SKIP_SET").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let set: std::collections::HashSet<String> = text.lines().filter_map(|l| l.get(..16)).map(str::to_owned).collect();
+        if !set.is_empty() {
+            tracing::info!(shaders = set.len(), "a set of shaders is skipped (VICTORY_SKIP_SET)");
+        }
+        set
+    });
+    if set.is_empty() || crate::ab::pick("VICTORY_SKIP_SET") == Some(false) {
+        return None;
+    }
+    p.shaders.iter().find(|s| set.contains(&s.hash)).map(|s| s.hash.as_str())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]

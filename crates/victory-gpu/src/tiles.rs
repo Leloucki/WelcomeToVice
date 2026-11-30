@@ -357,7 +357,12 @@ impl Tiled {
     /// the level would stay empty until the title writes the texture.
     pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, room),
+            Some(host) => {
+                // (`VICTORY_SEND_ASIDE`: the tiles go on the queue behind the
+                // submissions before.)
+                crate::host::aside_drain();
+                self.uploaded_on(host.queue(), &host.device, texture, held, room)
+            }
             None => (false, false),
         }
     }
@@ -392,7 +397,11 @@ impl Tiled {
     /// hold what their last owner left.
     pub(crate) fn card_wrote(&self, texture: &ID3D12Resource, levels: u32) -> bool {
         match host() {
-            Some(host) => self.card_wrote_on(host.queue(), &host.device, texture, levels),
+            Some(host) => {
+                // (As in [`Tiled::uploaded`].)
+                crate::host::aside_drain();
+                self.card_wrote_on(host.queue(), &host.device, texture, levels)
+            }
             None => false,
         }
     }

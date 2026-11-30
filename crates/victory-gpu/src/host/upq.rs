@@ -47,11 +47,46 @@ const MOST: u64 = 512 << 20;
 /// Our buffers are made in sizes of powers of two from this on.
 const LEAST: u64 = 4 << 20;
 
+/// The most bytes our buffers of slots no submission has now keep
+/// (`VICTORY_UP_KEPT_MB`; unset: all, as before). A buffer is as big as the
+/// biggest submission its slot ever sent (64 MB and more while the world
+/// loads), was rounded up to a power of two and never went: 20 of them held
+/// 1,152 MB of the card while a submission sends 1.3 MB (census of run VR1,
+/// 28/11), and textures were refused for lack of room. With it the smallest
+/// free buffer that fits is taken (none does: a new one, no other is made
+/// anew for it), sizes go by 4 MiB, a free one goes when nothing has taken it
+/// for [`IDLE_MS`], and the biggest free ones while they are over this
+/// together. (Over this alone, at 96 MB, they were made again 17 times a
+/// second: 1.3 ms a frame more of the submitting thread, run UK1.)
+fn kept() -> Option<u64> {
+    static KEPT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_UP_KEPT_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    })
+}
+
+/// How long a free buffer is kept without use, with [`kept`].
+const IDLE_MS: u64 = 4000;
+
+/// Our buffers made and let go since the start.
+static BOUNCES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Which of the free slots' buffers (bytes; none: 0) is taken for `total`
+/// bytes: the smallest that fits, else one without a buffer; else none (a
+/// new slot).
+fn pick(free: &[u64], total: u64) -> Option<usize> {
+    let fits = (0..free.len()).filter(|&i| free[i] >= total).min_by_key(|&i| free[i]);
+    fits.or_else(|| (0..free.len()).find(|&i| free[i] == 0))
+}
+
 /// One submission's: a copy list and our buffer in the card's memory.
 pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
+    /// When it was last sent with (`crate::host::now_ms`).
+    used: u64,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by one submission at a time.
@@ -114,7 +149,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Slot { allocator, list, bounce: None })
+            Ok(Slot { allocator, list, bounce: None, used: 0 })
         })()
         .ok()
     }
@@ -149,12 +184,21 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    let Some(mut slot) = q.free.pop().or_else(|| make_slot(&host.device)) else {
+    let free = if kept().is_some() {
+        let sizes: Vec<u64> = q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).collect();
+        pick(&sizes, total).map(|i| q.free.swap_remove(i))
+    } else {
+        q.free.pop()
+    };
+    let Some(mut slot) = free.or_else(|| make_slot(&host.device)) else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
     if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
-        let size = total.next_power_of_two().max(LEAST);
+        let size =
+            if kept().is_some() { total.next_multiple_of(LEAST) } else { total.next_power_of_two().max(LEAST) };
+        BOUNCES[0].fetch_add(1, Relaxed);
+        BOUNCES[1].fetch_add(u64::from(slot.bounce.is_some()), Relaxed);
         slot.bounce = None;
         let Some(made) = host.uav_buffer(size) else {
             q.free.push(slot);
@@ -165,6 +209,9 @@ pub(super) unsafe fn send(
         slot.bounce = Some((made, size));
     }
     let (bounce, _) = slot.bounce.clone()?;
+    if kept().is_some() {
+        slot.used = super::now_ms();
+    }
     // SAFETY: the slot's last submission has run (it came back with its
     // plan); the caller's for the buffers.
     let recorded = unsafe {
@@ -214,6 +261,20 @@ pub(super) fn give_back(slot: Slot) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
+        // (Their submissions have run: nothing reads what goes.)
+        let Some(kept) = kept() else { return };
+        let now = super::now_ms();
+        for slot in q.free.iter_mut().filter(|s| s.bounce.is_some() && now.saturating_sub(s.used) > IDLE_MS) {
+            slot.bounce = None;
+            BOUNCES[1].fetch_add(1, Relaxed);
+        }
+        let mut total: u64 = q.free.iter().filter_map(|s| s.bounce.as_ref().map(|b| b.1)).sum();
+        while total > kept {
+            let biggest = q.free.iter_mut().max_by_key(|s| s.bounce.as_ref().map_or(0, |b| b.1));
+            let Some((_, size)) = biggest.and_then(|s| s.bounce.take()) else { break };
+            total -= size;
+            BOUNCES[1].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -223,8 +284,28 @@ pub(super) fn line(frames: f64) {
     if subs + before > 0.0 {
         tracing::info!(
             "copies in the card's memory brought up on a copy queue per frame (VICTORY_UP_QUEUE): {subs:.1} submissions, \
-             {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with)",
-            bytes / 1048576.0
+             {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with); \
+             our buffers since the start: {} made, {} let go",
+            bytes / 1048576.0,
+            BOUNCES[0].load(Relaxed),
+            BOUNCES[1].load(Relaxed)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick;
+
+    /// The smallest buffer that fits is taken; if none does, one without a
+    /// buffer; else none.
+    #[test]
+    fn the_smallest_buffer_that_fits_is_taken() {
+        assert_eq!(pick(&[], 1), None);
+        assert_eq!(pick(&[64, 8, 16], 10), Some(2));
+        assert_eq!(pick(&[64, 8, 16], 64), Some(0));
+        assert_eq!(pick(&[64, 0, 16], 100), Some(1));
+        assert_eq!(pick(&[64, 8, 16], 100), None);
+        assert_eq!(pick(&[0, 8], 4), Some(1));
     }
 }

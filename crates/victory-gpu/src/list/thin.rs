@@ -315,6 +315,8 @@ fn start() {
                         }
                     }
                 };
+                #[cfg(feature = "diagnostics")]
+                crate::dose::at(crate::dose::LIST);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
@@ -469,6 +471,29 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// A step of ours at this place of the list ([`ours`]).
+const OURS: u64 = after(17);
+
+/// A step of ours that a list runs at the place it was given, with the list
+/// it is translated on.
+pub(crate) type Step = Box<dyn FnOnce(This) + Send>;
+
+/// Puts `step` into title list `this` at the place its calls have come to:
+/// the thread that translates them runs it there, with the list of ours
+/// they go to. False if the list's calls are not written down (they are
+/// made at once: the caller runs it itself).
+pub(crate) fn ours(this: This, step: Step) -> bool {
+    if this.is_null() || !on() {
+        return false;
+    }
+    let front = front(this);
+    if front.recording.is_none() || front.closed {
+        return false;
+    }
+    let boxed = Box::into_raw(Box::new(step)) as u64;
+    front.put(OURS, &[boxed]);
+    true
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -697,6 +722,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        if op == OURS {
+            // SAFETY: made by `ours`, named once.
+            let step = *unsafe { Box::from_raw(w[0] as *mut Step) };
+            // (A list left in the middle runs nothing more; the step is
+            // let go of.)
+            if !skip {
+                step(list);
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {

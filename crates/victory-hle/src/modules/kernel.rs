@@ -434,6 +434,43 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// Whether a thread of the title's is kept to the processors the title names
+/// (`VICTORY_TITLE_AFFINITY=0`: it is not; unset, it is). The title pins every
+/// thread it makes, by a table of its own (`+0x1ad0fd0`): eight to processors
+/// 0 to 7, eleven and its main thread to 8 to 12, one to 13. On the console the
+/// rest of the system has processors of its own; here our threads want these
+/// too, and the title's cannot give way to them.
+fn pins() -> bool {
+    static PINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PINS.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_none_or(|v| v != "0"))
+}
+
+/// [`pins`].
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    to: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    was: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, SetThreadGroupAffinity};
+    let pins = pins();
+    if !to.is_null() {
+        // SAFETY: the title passes a processor set.
+        let mask = unsafe { (*to).Mask };
+        tracing::debug!(mask = format_args!("{mask:#x}"), pins, "the title pins a thread");
+    }
+    // SAFETY: the title passes a thread handle, a processor set to read and
+    // room for one (or none).
+    unsafe {
+        if pins {
+            SetThreadGroupAffinity(thread, to, was)
+        } else if was.is_null() {
+            1
+        } else {
+            GetThreadGroupAffinity(thread, was)
+        }
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +479,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +507,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -696,6 +735,28 @@ mod tests {
             assert_eq!(SetThreadPriority(thread, -15), 1);
             // SAFETY: as above.
             assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A thread is pinned as the title asks, and what it had is said.
+    #[test]
+    fn a_thread_goes_to_the_processors_asked_for() {
+        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread, plain data.
+            let (thread, mut had, mut was, mut now): (_, GROUP_AFFINITY, GROUP_AFFINITY, GROUP_AFFINITY) =
+                unsafe { (GetCurrentThread(), std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed()) };
+            // SAFETY: room for one.
+            assert_ne!(unsafe { GetThreadGroupAffinity(thread, &mut had) }, 0);
+            let one = GROUP_AFFINITY { Mask: had.Mask & had.Mask.wrapping_neg(), ..had };
+            assert_ne!(SetThreadGroupAffinity(thread, &one, &mut was), 0);
+            assert_eq!(was.Mask, had.Mask);
+            // SAFETY: as above.
+            assert_ne!(unsafe { GetThreadGroupAffinity(thread, &mut now) }, 0);
+            assert_eq!(now.Mask, if pins() { one.Mask } else { had.Mask });
         })
         .join()
         .unwrap();

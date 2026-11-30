@@ -104,6 +104,13 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+/// `RootType::Other` code of a user-data dword the host computes
+/// ([`super::rt_cores`]): the view heap slot of the host's own ray-tracing
+/// structure ("scene") of what the view at dword `dword` of the descriptor
+/// table of root parameter `slot` names (the structure of the title whose
+/// address [`USER_VIEW_ADDRESS`] gives), all ones when the host has none.
+pub const USER_VIEW_SCENE: u32 = 0x107;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -116,6 +123,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// Ray queries (`emit/intersect.rs`).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
@@ -943,6 +952,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAYTRACING_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

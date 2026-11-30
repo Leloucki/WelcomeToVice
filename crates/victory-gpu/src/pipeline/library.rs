@@ -578,15 +578,45 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// How often the library is written while pipelines are added to it:
+/// `VICTORY_LIBRARY_SAVE_S=<s>` (20 unset). Each time is the whole file,
+/// 365 MB here, and they come where new pipelines do, in places never seen:
+/// 21 times in run HM3's 44 minutes. What is added after the last one is
+/// written as the title ends; a title that is killed loses it.
+fn save_every() -> std::time::Duration {
+    static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| save_asked(std::env::var("VICTORY_LIBRARY_SAVE_S").ok().as_deref()))
+}
+
+fn save_asked(v: Option<&str>) -> std::time::Duration {
+    let s = v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| (5..=3600).contains(s)).unwrap_or(20);
+    std::time::Duration::from_secs(s)
+}
+
+#[cfg(test)]
+mod save_tests {
+    use std::time::Duration;
+
+    /// The time between two saves is seconds; what makes no sense is the
+    /// usual time.
+    #[test]
+    fn saves_are_seconds_apart() {
+        assert_eq!(super::save_asked(None), Duration::from_secs(20));
+        assert_eq!(super::save_asked(Some("300")), Duration::from_secs(300));
+        for usual in ["", "0", "4", "x", "99999"] {
+            assert_eq!(super::save_asked(Some(usual)), Duration::from_secs(20), "{usual}");
+        }
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and [`save_every`] has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
             return;
         }
         *last = Some(std::time::Instant::now());

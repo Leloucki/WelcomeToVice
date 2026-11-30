@@ -180,6 +180,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Write-combined memory (protection bit 0x400): what shaders write in
+    // its copies may stay on the card (`VICTORY_WC_NO_BACK`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -333,6 +338,11 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    if size >= MIB
+        && let Some(at) = large_block(size, attributes)
+    {
+        return at;
+    }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -348,12 +358,70 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
+        user
+    };
+    HEAP.fetch_add(layout.size(), Ordering::Relaxed);
+    if size >= MIB {
+        note_large(size, attributes, user as usize, false);
+    }
+    user.cast()
+}
+
+/// Blocks [`large_block`] made: address → length.
+static LARGE: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+
+/// `VICTORY_XMEM_LARGE_WATCHED=1`: see [`large_block`]. Off by default.
+fn large_watched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_XMEM_LARGE_WATCHED").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "XMemAllocDefault: blocks of 1 MiB and more as title memory");
+        on
+    })
+}
+
+/// With [`large_watched`], a block of 1 MiB or more, aligned to at most
+/// 64 KiB, is title memory ([`XMemVirtualAlloc`]): below 1 TiB and
+/// write-watched like the rest of it. From the host heap it is neither, so
+/// the GPU side copies such a block whole at every refresh (a committed
+/// resource's memory comes from here: 21 MB a frame up, and as much
+/// fetched back, for one 20 MB buffer of Grand Theft Auto VI) and cannot
+/// tell the GPU's own writes from the title's. `None`: the heap's turn.
+fn large_block(size: usize, attributes: u64) -> Option<*mut c_void> {
+    let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f);
+    if !large_watched() || align > PAGE {
+        return None;
+    }
+    let len = size.checked_next_multiple_of(PAGE)?;
+    let at = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        len,
+        MEM_RESERVE | MEM_COMMIT,
+        GRAPHICS,
+        PAGE_READWRITE,
+    );
+    if at.is_null() {
+        return None;
+    }
+    LARGE.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, len);
+    note_large(size, attributes, at as usize, true);
+    Some(at)
+}
+
+/// Says the 1st to 32nd block of 1 MiB and more, then the 64th, 128th..:
+/// where it went, and whether it is title memory ([`large_block`]).
+fn note_large(size: usize, attributes: u64, at: usize, title: bool) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        tracing::info!(
+            "XMemAllocDefault: block {n} of 1 MiB and more: {size:#x} bytes, attributes {attributes:#x}, at {at:#x}, title memory: {title}"
+        );
     }
 }
 
@@ -369,8 +437,20 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
+        let large = if large_watched() {
+            LARGE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize))
+        } else {
+            None
+        };
+        if let Some(len) = large {
+            // What the GPU side noted of it goes first, as in `title_virtual_free`.
+            victory_gpu::title_memory_freed(address as usize, len);
+            VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        HEAP.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -421,7 +501,11 @@ impl Section {
         }
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+            let base = unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize;
+            if base != 0 {
+                victory_gpu::title_memory_window(self.handle as usize, base);
+            }
+            base
         });
         if base == 0 {
             return None;
@@ -707,6 +791,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    victory_gpu::title_pages_made(n);
     1
 }
 
@@ -1914,8 +1999,40 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// Bytes of the host heap's blocks [`XMemAllocDefault`] holds now.
+static HEAP: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORY_TITLE_MEMORY=console`: the title's two questions about memory
+/// get a console's answers, [`title_held`] as what it uses and its budget
+/// as all the machine has, instead of our process's commit and the PC's
+/// RAM (22 GB used against a limit of 7.6 GB, and 0.4 GB of RAM free, in
+/// run DS1, whose streaming read again what it had read 80% of the time,
+/// some pieces every 0.6 s). Off by default: the answers stay as before.
+fn console_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_MEMORY").is_ok_and(|v| v.trim() == "console"))
+}
+
+/// The title's budget: what the console gives it, less what it handed to
+/// the system.
+fn title_limit() -> usize {
+    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed)
+}
+
+/// What the title holds: its physical pages, its heap blocks and its large
+/// blocks.
+// shortcut: its own virtual allocations, its image and its stacks are not
+// counted; a fixed 256 MiB stands for them.
+fn title_held() -> usize {
+    let pages = page_table().pages.len() * PAGE;
+    let large: usize = LARGE.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+    pages + large + HEAP.load(Ordering::Relaxed) + 256 * MIB
+}
+
+/// The title's budget and our process's commit as what it uses (with
+/// [`console_memory`]: what the title holds). No tools memory: a retail
+/// console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1929,10 +2046,11 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let (gpu_optimal, _) = victory_gpu::console::current().title_memory();
+    let title_limit = title_limit();
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used: if console_memory() { title_held().min(title_limit) } else { counters.PagefileUsage },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -1945,19 +2063,60 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // heaps and the pages it mapped); count those if this line shows the
     // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if asked.is_power_of_two() || asked.is_multiple_of(1024) {
         tracing::info!(
-            asked = asked + 1,
+            asked,
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            commit_mb = counters.PagefileUsage >> 20,
+            console = console_memory(),
             "the title asks how much memory it uses"
         );
     }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// The host's answer, or with [`console_memory`] a console's: the title's
+/// budget as all the memory there is (physical and to commit), what it
+/// does not hold as free; the address space stays the host's.
+pub extern "system" fn GlobalMemoryStatusEx(
+    buffer: *mut windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX,
+) -> BOOL {
+    // SAFETY: the title passes its structure, its length filled in.
+    let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(buffer) };
+    if ok == 0 || buffer.is_null() {
+        return ok;
+    }
+    // SAFETY: filled in by the host just now.
+    let status = unsafe { &mut *buffer };
+    let (host_total, host_free) = (status.ullTotalPhys, status.ullAvailPhys);
+    if console_memory() {
+        let limit = title_limit() as u64;
+        let held = (title_held() as u64).min(limit);
+        status.ullTotalPhys = limit;
+        status.ullAvailPhys = limit - held;
+        status.ullTotalPageFile = limit;
+        status.ullAvailPageFile = limit - held;
+        status.dwMemoryLoad = (held * 100 / limit.max(1)) as u32;
+    }
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if asked.is_power_of_two() || asked.is_multiple_of(1024) {
+        tracing::info!(
+            asked,
+            total_mb = status.ullTotalPhys >> 20,
+            free_mb = status.ullAvailPhys >> 20,
+            host_total_mb = host_total >> 20,
+            host_free_mb = host_free >> 20,
+            console = console_memory(),
+            "the title asks how much memory the machine has"
+        );
+    }
+    ok
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -1996,7 +2155,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
-        dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*", "api-ms-win-core-sysinfo-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
@@ -2011,6 +2170,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemVirtualAlloc),
             hle_export!(XMemVirtualQuery),
             hle_export!(XMemGetWorkingSetStatistics),
+            hle_export!(GlobalMemoryStatusEx),
             hle_export!(XMemTransferMemory),
         ],
     }

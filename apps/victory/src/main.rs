@@ -135,6 +135,10 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Only the pipelines of the same shaders as those earlier runs drew
+        /// with (another state of them: what a place not seen yet asks for).
+        #[arg(long)]
+        near: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -228,7 +232,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, near, these } => warm::run(jobs, limit, again, used, near, these),
         Command::Run {
             exe,
             unimplemented,

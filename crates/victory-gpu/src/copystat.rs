@@ -439,7 +439,7 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The system's allocator with every block counted in [`OWN`] (two atomic
+/// The process's heap ([`crate::heap`]) with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
 
@@ -448,7 +448,7 @@ struct Counting;
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { crate::heap::alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -458,7 +458,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { crate::heap::alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -470,12 +470,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { crate::heap::dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = unsafe { crate::heap::realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -807,6 +807,8 @@ fn log_memory_map() {
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
@@ -826,6 +828,14 @@ fn log_memory() {
     // budget and use the lines below print.
     if let Some(h) = crate::host::host() {
         h.log_video_memory("with the memory line");
+        #[cfg(feature = "diagnostics")]
+        if let Some(line) = crate::vram::line() {
+            tracing::info!("{line}");
+        }
+        #[cfg(feature = "diagnostics")]
+        for line in crate::resource::targets_shared().into_iter().flatten() {
+            tracing::info!("{line}");
+        }
     }
     // What else holds memory: the map, on a thread of its own, with every
     // sixth line; and what the shader table and the pipeline library keep.
@@ -876,6 +886,26 @@ fn log_memory() {
         mb(card[0]),
         mb(card[3]),
     );
+    #[cfg(feature = "diagnostics")]
+    tracing::info!(
+        "buffers made since the start, by the place that asked (most first): {}; taken from the lists' upload pool instead (VICTORY_UPLOAD_POOL): {}; read-back buffers made {}, taken from their pool instead (VICTORY_READ_BACK_POOL) {}; windows remembered (VICTORY_FIND_LOOSE) {}, looked for {}; refresh steps (VICTORY_FOLD_REFRESH) {}, folded into them {}; constants (VICTORY_CONST_ONCE) {}, shown again {}",
+        crate::host::made_by_line(),
+        crate::host::UPLOADS_TAKEN.load(Relaxed),
+        crate::host::READ_BACKS_MADE[0].load(Relaxed),
+        crate::host::READ_BACKS_MADE[1].load(Relaxed),
+        crate::shadow::FOUND_LOOSE_N[0].load(Relaxed),
+        crate::shadow::FOUND_LOOSE_N[1].load(Relaxed),
+        crate::host::FOLDED[0].load(Relaxed),
+        crate::host::FOLDED[1].load(Relaxed),
+        crate::host::CONST_AGAIN[0].load(Relaxed),
+        crate::host::CONST_AGAIN[1].load(Relaxed)
+    );
+    #[cfg(feature = "diagnostics")]
+    if let Some(line) = crate::host::streaming::line() {
+        tracing::info!("{line}");
+    }
+    #[cfg(feature = "diagnostics")]
+    tracing::info!("{}; the memory line took {:.0} ms so far, on a thread of its own", crate::host::sweep_parts_line(), began.elapsed().as_secs_f64() * 1e3);
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
@@ -1012,12 +1042,35 @@ fn log_memory() {
     // the title made and never used.
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         memory that is in more than one window, and is copied once for each), {:.0} MB of them in card memory the CPU maps \
+         (VICTORY_WINDOWS_BAR_MB; {:.0} MB kept free for more), {:.0} MB with a side on the card (VICTORY_CARD_WINDOWS_MB); \
+         host lists never reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        mb(crate::shadow::windows_where()[1]),
+        mb(crate::shadow::windows_room_kept()),
+        mb(crate::shadow::windows_where()[2]),
         lists[3],
     );
+    {
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        let now = crate::frame::current();
+        let frames = now.saturating_sub(FRAME.swap(now, Relaxed)).max(1) as f64;
+        let c: Vec<f64> = crate::draw::INDIRECT_MAXIMA.iter().map(|v| v.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "indirect commands per frame: {:.0} calls, their maxima {:.0} in all (by the maximum, calls and sum: one {:.0} {:.0}; to 16 {:.1} {:.0}; \
+             to 128 {:.1} {:.0}; to 1,024 {:.1} {:.0}; more {:.1} {:.0}); with a count {:.1} {:.0}; the largest {:.0}",
+            c[0], c[1], c[2], c[7], c[3], c[8], c[4], c[9], c[5], c[10], c[6], c[11], c[12], c[13], c[14] * frames
+        );
+    }
+    if crate::resource::orphans_go() {
+        let [found, ms, went, bytes, kept] = [0, 1, 2, 3, 4].map(|i| crate::resource::ORPHANED[i].load(std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "memory of textures whose title memory is gone (VICTORY_TEXTURE_ORPHANS=1): {found} found by the last look ({ms} ms); let go since \
+             the start {went} {:.0} MB; looked at and kept {kept} times",
+            mb(bytes)
+        );
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),
@@ -1491,9 +1544,12 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    // (`VICTORY_GPU_TIMING_LINES=<n>`: that many of them, 40 unset.)
+    static LINES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let lines = *LINES.get_or_init(|| std::env::var("VICTORY_GPU_TIMING_LINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40));
+    for (what, (n, us, longest)) in by.into_iter().take(lines) {
         tracing::info!(
-            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
+            "  the card's time by command (timing run): {:.3} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             longest as f64 / 1e3

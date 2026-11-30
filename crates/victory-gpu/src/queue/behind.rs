@@ -114,6 +114,8 @@ struct Entry<W> {
     what: W,
     /// [`Work::mark_now`] when it was put in the line.
     mark: u64,
+    /// When that was (counters).
+    pushed: Instant,
 }
 
 struct State<W> {
@@ -186,7 +188,7 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what, mark });
+        state.items.push_back(Entry { number, queue, what, mark, pushed: Instant::now() });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -266,6 +268,7 @@ impl<W: Work> Lane<W> {
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         loop {
+            crate::cores::apply_priority(crate::cores::Role::Submit);
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
@@ -300,11 +303,12 @@ impl<W: Work> Lane<W> {
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let pushed = entry.pushed;
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, mark });
+            state.items.insert(at + i, Entry { number, queue, what, mark, pushed });
         }
     }
 
@@ -363,6 +367,7 @@ impl<W: Work> Lane<W> {
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
+        let mut pushed = entry.pushed;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
             // A wait that goes: what its queue has behind it was written
             // before it was met, which is now at the latest.
@@ -403,19 +408,20 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, mark: theirs } = next;
+            let Entry { number, queue, what, mark: theirs, pushed: theirs_pushed } = next;
             let waits = what.ask().is_some() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    pushed = pushed.max(theirs_pushed);
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, pushed: theirs_pushed });
                     break;
                 }
             }
@@ -423,8 +429,13 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
+            #[cfg(feature = "diagnostics")]
+            crate::watch::epoch_of(Some(pushed));
         }
+        let _ = pushed;
         entry.what.go(forced);
+        #[cfg(feature = "diagnostics")]
+        crate::watch::epoch_of(None);
         {
             let mut state = self.lock();
             state.running = None;
@@ -495,7 +506,9 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        let began = Instant::now();
         let jobs = jobs_of(queue as This, &lists);
+        STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -632,6 +645,8 @@ impl Work for Job {
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
+                crate::dose::at(crate::dose::SUBMIT);
+                #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
@@ -693,7 +708,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -706,6 +721,9 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Microseconds our thread took the submitted lists' host lists out of them
+/// (`unfold`: not in `BUSY`).
+const UNFOLDING: usize = 11;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -931,7 +949,8 @@ pub(super) fn line(frames: f64) {
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
-         when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
+         when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.1} more taking the host lists \
+         out of the submitted ones (VICTORY_IDLE_CLOSED); threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
         s[RUNS] / frames,
@@ -939,6 +958,7 @@ pub(super) fn line(frames: f64) {
         s[DEPTH] / s[RUNS].max(1.0),
         s[DEEPEST],
         ms(BUSY),
+        ms(UNFOLDING),
         ms(ROOM),
         ms(AT_PRESENT),
         ms(DRAINING),

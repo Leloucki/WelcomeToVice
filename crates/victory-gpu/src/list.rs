@@ -160,6 +160,15 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     crate::copystat::recorded(started);
 }
 
+/// Something of ours recorded into the host list of title list `this` set
+/// what it liked (pipeline, root signatures, heaps; `crate::streamline`):
+/// the next draw or dispatch sets the title's again, as after a cut
+/// ([`crate::draw::State::replay`]).
+#[cfg(windows)]
+pub(crate) fn replay_state(this: This) {
+    with_state(this, |list, state| state.replay(list));
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -205,10 +214,11 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and whether it was closed after its reset
+/// ([`idle_closed`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, bool);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -234,6 +244,20 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// [`IDLE_MOST`]'s count: `VICTORY_IDLE_MOST=<n>` (512 unless given), and in
+/// diagnostics builds 256 in the phases of `VICTORY_IDLE_FEW` named in
+/// `VICTORY_AB` (27/11: ~1,540 host lists alive and ~11 GB of write-combined
+/// memory, much of it the driver's; whether fewer idle lists hold less).
+#[cfg(windows)]
+fn idle_most() -> usize {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_IDLE_FEW") == Some(true) {
+        return 256;
+    }
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_IDLE_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(IDLE_MOST.0))
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -242,22 +266,78 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
-/// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// Whether the lists kept for reuse are closed when they are kept
+/// (`VICTORY_IDLE_CLOSED=1`; off by default; A/B-able). A list taken from a
+/// submitted title list is replaced by one of them, which must be closed for
+/// the title's next call on it, a reset: so far the submitting thread closed
+/// it there, ~157 closings a frame, ~2.2 ms of it in gameplay (study
+/// `colab/mensagens`, 27/11 05:34). With the relay the landed lists are then
+/// also reset and kept by the helper thread alone, not by the submitting
+/// thread after each submission (`Host::send_late`): test IC, closing them
+/// at [`recycle`] alone took the 2 ms out of the unfolding and put 1.5 back
+/// in the submitting thread's work.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+pub(crate) fn idle_closed() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_IDLE_CLOSED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_CLOSED").is_some_and(|v| v == "1"))
+}
+
+/// Whether a submitted title list gets another host list only at its reset
+/// (`VICTORY_LIST_LAZY=1`; off by default), not at once. The title resets a
+/// list some three frames after it was submitted, and until then each of its
+/// 650 lists held a host list that did nothing: the driver's memory for
+/// commands stays with it, on the card (1.2 KB a dispatch) and in the PC's, at
+/// the most any recording ever took.
+#[cfg(windows)]
+fn lazy_hosts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1"))
+}
+
+/// What takes the place of a submitted title list's host list: none
+/// ([`lazy_hosts`]), or a closed one. `Err`: there is none to be had.
+#[cfg(windows)]
+fn replacement() -> Result<Option<crate::host::HostList>, ()> {
+    if lazy_hosts() {
+        return Ok(None);
+    }
+    fresh_list_as(false).map(Some).ok_or(())
+}
+
+/// A host list that has run, as a title's list is after its reset, or a
+/// new one: open for recording, or closed (`open` false) for a title's list
+/// whose next call is its reset.
+#[cfg(windows)]
+fn fresh_list_as(open: bool) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
-    match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+    let (list, closed) = match idle {
+        Some(Idle(list, _, closed)) => (list, closed),
+        None => (crate::host::host().and_then(|h| h.new_list().ok())?, false),
+    };
+    match (open, closed) {
+        // (Nothing was recorded since its reset: a reset again is cheap.)
+        (true, true) => list.reset(),
+        (false, false) => list.close(),
+        _ => {}
     }
+    Some(list)
+}
+
+/// A host list open for recording ([`fresh_list_as`]).
+#[cfg(windows)]
+fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_as(true)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -273,16 +353,24 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
+        // (`VICTORY_LIST_CARD_TRIM`: its card scratch cut back.)
+        host.trim_card_scratch();
+        // (Closed here, beside the submitting thread, for the title list it
+        // will replace.)
+        let closed = idle_closed();
+        if closed {
+            host.close();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes, closed));
             idle.1 += bytes;
         }
     }
@@ -397,16 +485,15 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // The title's next call on its list is a reset, which wants the new
+        // host list closed.
+        let Ok(fresh) = replacement() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -469,17 +556,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // The title's next call on its list is a reset, which wants the new
+        // host list closed.
+        let Ok(fresh) = replacement() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
                 continue;
             };
             let uploads =
@@ -678,6 +764,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // (Its host list went with its submission: another, closed.)
+        if list.host.is_none() && lazy_hosts() {
+            list.host = fresh_list_as(false);
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -1216,7 +1306,7 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = host.read_back(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);

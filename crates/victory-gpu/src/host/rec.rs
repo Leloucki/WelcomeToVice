@@ -84,6 +84,12 @@ impl Rec {
         self.any.store(true, Relaxed);
     }
 
+    /// The list's interface pointer, to know it by (nothing held is
+    /// recorded: the list may be closed).
+    pub(crate) fn identity(&self) -> usize {
+        windows::core::Interface::as_raw(&self.list) as usize
+    }
+
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());

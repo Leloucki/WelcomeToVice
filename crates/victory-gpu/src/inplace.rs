@@ -288,6 +288,9 @@ struct Views {
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
+    /// The runtime's view of a whole section, by its handle
+    /// ([`title_memory_window`]).
+    kept: Vec<(usize, usize)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -298,6 +301,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
+    kept: Vec::new(),
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -316,7 +320,16 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
+    v.kept.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+}
+
+/// The runtime keeps a view of all of `section` at `base`, which it writes
+/// the title's pages through (DirectStorage).
+pub fn title_memory_window(section: usize, base: usize) {
+    let mut v = views_mut();
+    v.kept.retain(|w| w.0 != section);
+    v.kept.push((section, base));
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -324,6 +337,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.kept.retain(|w| w.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -421,6 +435,24 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
         return Vec::new();
     }
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+}
+
+/// Every address of the 64 KiB page shown at `page`: in the title's views
+/// (`page` itself included) and in those of whole sections that the runtime
+/// and this layer keep; empty if `page` is not a view.
+pub(crate) fn every_address(page: usize) -> Vec<usize> {
+    let v = views();
+    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+        return Vec::new();
+    };
+    let within = page.wrapping_sub(base);
+    if within >= bytes || !within.is_multiple_of(K64) {
+        return Vec::new();
+    }
+    let offset = offset + within as u64;
+    let mut all = v.pages.get(&(section, offset)).cloned().unwrap_or_default();
+    all.extend(v.whole.iter().chain(&v.kept).filter(|w| w.0 == section && w.1 != 0).map(|w| w.1 + offset as usize));
+    all
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +

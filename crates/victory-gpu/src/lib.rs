@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+pub(crate) mod live;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
@@ -30,6 +31,10 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod cullwatch;
+#[cfg(windows)]
+mod heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -51,6 +56,78 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+mod presentlog;
+#[cfg(windows)]
+mod streamline;
+/// The title's upscaler calls, for DLSS Frame Generation (`streamline`).
+#[cfg(windows)]
+pub use streamline::{UpscaleInputs, dlss_replaces_fsr, upscale_dispatch, upscale_seen};
+
+/// The settings menu (F1) is shown: the title gets no keyboard meanwhile.
+#[cfg(windows)]
+pub fn menu_open() -> bool {
+    host::menu::open()
+}
+
+/// A pad's raw buttons (XInput's bits), for the settings menu; whether the
+/// title's pad must look idle.
+#[cfg(windows)]
+pub fn menu_pad(buttons: u16) -> bool {
+    host::menu::pad(buttons)
+}
+
+/// The settings menu has the player take a step (its jumps): the title is
+/// given forward on the pad and on the keyboard.
+#[cfg(windows)]
+pub fn menu_step() -> bool {
+    host::menu::step()
+}
+
+/// Whether `switch` is on now, if it is one of those `VICTORY_AB` changes.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn ab_on(switch: &str) -> Option<bool> {
+    ab::bit(switch).map(ab::on)
+}
+
+/// The title was given `count` physical pages of 64 KiB (its streaming pool's
+/// size may be set then).
+#[cfg(windows)]
+pub fn title_pages_made(count: usize) {
+    host::streaming::pages_made(count);
+}
+
+/// The title's world has been on the screen (many draws a frame for a
+/// while): scripted keys of a test may stop there.
+#[cfg(windows)]
+pub fn in_world() -> bool {
+    host::menu::in_world()
+}
+/// Whether `VICTORY_AB` switches `name` on and off while the title runs, and
+/// whether it is on now (diagnostics builds).
+#[cfg(windows)]
+pub fn ab_names(name: &str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    return ab::bit(name).is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+/// `Some(on)` if `VICTORY_AB` names `name`.
+#[cfg(windows)]
+pub fn ab_pick(name: &str) -> Option<bool> {
+    #[cfg(feature = "diagnostics")]
+    return ab::pick(name);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -87,6 +164,10 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod cardhash;
+#[cfg(windows)]
+mod rt;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
@@ -97,6 +178,8 @@ mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod texram;
+#[cfg(windows)]
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
@@ -105,6 +188,10 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod vram;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod dose;
 #[cfg(windows)]
 mod texback;
 
@@ -129,7 +216,9 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view, title_memory_window};
+#[cfg(windows)]
+pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

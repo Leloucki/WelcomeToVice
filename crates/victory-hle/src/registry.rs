@@ -46,6 +46,24 @@ macro_rules! hle_export {
     };
 }
 
+/// Title DLLs a module of ours serves some exports of, ahead of the DLL
+/// itself, which stays the title's: mapped from its folder, its other
+/// exports and its own calls its own. The FidelityFX loader (`fidelityfx`,
+/// with `VICTORY_FFX_WATCH=1`).
+pub const INTERPOSED: &[&str] = &["amd_fidelityfx_loader_xbox.dll"];
+
+/// Whether `dll` is one of [`INTERPOSED`] (any case). Not with DLSS in the
+/// place of the title's FidelityFX (`VICTORY_DLSS=1`): our module answers
+/// all its calls, and the DLL is not mapped at all.
+pub fn interposed(dll: &str) -> bool {
+    // (The structure builder keeps its other exports: `modules::bvh_builder`.)
+    #[cfg(windows)]
+    if dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") {
+        return modules::bvh_builder::on();
+    }
+    INTERPOSED.iter().any(|d| d.eq_ignore_ascii_case(dll)) && !victory_gpu::dlss_replaces_fsr()
+}
+
 static REGISTRY: LazyLock<Vec<HleModule>> = LazyLock::new(modules::all);
 
 /// All modules we implement.

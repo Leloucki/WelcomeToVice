@@ -1181,6 +1181,12 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // `VICTORY_PAD_OFF=1` (for runs that are measured; the pad is read
+            // without the focus too, and a touch of it turns the camera).
+            static OFF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_PAD_OFF").is_some_and(|v| v == "1"));
+            if *OFF {
+                return None;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1191,8 +1197,14 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            // The settings menu reads the pad first, and while it is shown
+            // the title's looks idle.
+            let idle = victory_gpu::menu_pad(state.Gamepad.wButtons);
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = if idle { PadState::default() } else { convert(&state.Gamepad) };
+            if victory_gpu::menu_step() {
+                pad.left_y = 1.0;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1213,7 +1225,8 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
+            // (Not while our settings menu, F1, is shown: its keys are its own.)
+            if focused() && !victory_gpu::menu_open() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1222,6 +1235,9 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 down.extend(held);
+            }
+            if victory_gpu::menu_step() && !down.contains(&b'W') {
+                down.push(b'W');
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1250,10 +1266,13 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// `VICTORY_KEYS_IN_WORLD`, in the same form, times its keys from the
+    /// first moment the world is on the screen (a test that walks).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
-            let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
+        type Script = Vec<(Duration, Duration, u8)>;
+        fn parse(var: &str) -> Script {
+            let list = std::env::var(var).unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
                 let vk = match key.trim() {
@@ -1277,14 +1296,27 @@ mod host {
                 };
                 Some((from, to, vk))
             });
-            (Instant::now(), keys.collect())
-        });
+            keys.collect()
+        }
+        fn held(keys: &Script, now: Duration) -> impl Iterator<Item = u8> + '_ {
+            keys.iter().filter(move |&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk)
+        }
+        static SCRIPT: LazyLock<(Instant, Script)> = LazyLock::new(|| (Instant::now(), parse("VICTORY_KEYS")));
+        static IN_WORLD: LazyLock<Script> = LazyLock::new(|| parse("VICTORY_KEYS_IN_WORLD"));
+        static WORLD_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        // `VICTORY_KEYS_UNTIL_WORLD=1`: none once the world is on the screen
+        // (a test's Enter that gets it through the menus then makes the
+        // player jump).
+        static UNTIL_WORLD: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_UNTIL_WORLD").is_some_and(|v| v == "1"));
+        let world = (*UNTIL_WORLD || !IN_WORLD.is_empty()) && victory_gpu::in_world();
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        let mut down: Vec<u8> = if *UNTIL_WORLD && world { Vec::new() } else { held(keys, start.elapsed()).collect() };
+        if world && !IN_WORLD.is_empty() {
+            let since = WORLD_SINCE.get_or_init(Instant::now).elapsed();
+            down.extend(held(&IN_WORLD, since).filter(|vk| !down.contains(vk)).collect::<Vec<_>>());
+        }
+        down
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

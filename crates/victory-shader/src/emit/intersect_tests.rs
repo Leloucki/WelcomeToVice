@@ -194,6 +194,7 @@ pub(super) fn build_compute_shader(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -857,4 +858,54 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     if ran == 0 {
         eprintln!("not run on a device; lowered only");
     }
+}
+
+/// The title's own programs (`VICTORY_RT_TEST=<folder of containers>`; kept on
+/// the PC) translate with the host's ray queries, and the result validates.
+#[test]
+fn the_titles_programs_translate_with_ray_queries() {
+    let Some(folder) = std::env::var_os("VICTORY_RT_TEST") else {
+        return;
+    };
+    super::RT_CORES_HERE.set(Some(true));
+    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    if v.is_none() {
+        eprintln!("no validator");
+    }
+    let mut bad = 0;
+    for f in std::fs::read_dir(folder).unwrap().flatten() {
+        let path = f.path();
+        if path.extension().is_none_or(|e| e != "bin") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let walks = super::walks_structures(&bytes);
+        match super::translate(&bytes) {
+            Ok(shader) => {
+                let queries = shader
+                    .user_data
+                    .iter()
+                    .filter(|u| u.root == RootType::Other(super::USER_VIEW_SCENE))
+                    .count();
+                let valid = v.as_mut().map(|v| v.validate(&mut shader.dxil.clone()));
+                eprintln!(
+                    "{}: walks {walks}, {} bytes of DXIL, {} user dwords, {queries} scenes, validator {:?}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    shader.dxil.len(),
+                    shader.user_data_dwords(),
+                    valid
+                );
+                if let Some(Err(_)) = valid {
+                    bad += 1;
+                }
+                std::fs::write(path.with_extension("dxil"), &shader.dxil).unwrap();
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                bad += 1;
+            }
+        }
+    }
+    super::RT_CORES_HERE.set(None);
+    assert_eq!(bad, 0);
 }

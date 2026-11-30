@@ -1211,6 +1211,8 @@ impl Views {
         if self.shapes.len() >= SHAPES {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        note_shape(&self.shape_index, &shape, self.shapes.len() + 1);
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
@@ -1259,6 +1261,65 @@ impl Views {
             }
         };
         [i, self.list[i as usize].1]
+    }
+}
+
+/// Per word of a shape (whether unordered, the resource description's 14,
+/// the view's 14 without its address), how many new shapes differed there
+/// from the nearest one kept; then new shapes of buffers and of textures.
+#[cfg(feature = "diagnostics")]
+static SHAPE_DIFFS: [std::sync::atomic::AtomicU64; 31] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 31];
+
+/// Why shapes of placed views keep coming (they were meant to be as many as
+/// the title's kinds of textures and buffers): counts the words a new
+/// shape, the `n`th, differs in from its nearest kept one (next below in
+/// order, else next above), and says the counts at 1024, 2048.. shapes with
+/// that pair.
+#[cfg(feature = "diagnostics")]
+fn note_shape(index: &std::collections::BTreeMap<Shape, u32>, shape: &Shape, n: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let words = |s: &Shape| {
+        let mut w = [0u32; 29];
+        w[0] = u32::from(s.0);
+        w[1..15].copy_from_slice(&s.1);
+        w[15..].copy_from_slice(&s.2);
+        w
+    };
+    SHAPE_DIFFS[if shape.1[0] == 1 { 29 } else { 30 }].fetch_add(1, Relaxed);
+    let near = index.range(..*shape).next_back().or_else(|| index.range(*shape..).next());
+    let Some((near, _)) = near else {
+        return;
+    };
+    let (a, b) = (words(shape), words(near));
+    for i in 0..29 {
+        if a[i] != b[i] {
+            SHAPE_DIFFS[i].fetch_add(1, Relaxed);
+        }
+    }
+    if n >= 1024 && n.is_power_of_two() {
+        // Names: r = resource description word, d = view word (d10 and d11
+        // are the address, left out).
+        let name = |i: usize| match i {
+            0 => "unordered".to_string(),
+            1..=14 => format!("r{}", i - 1),
+            15..=24 => format!("d{}", i - 15),
+            _ => format!("d{}", i - 13),
+        };
+        let diffs: Vec<String> = (0..29)
+            .filter_map(|i| {
+                let c = SHAPE_DIFFS[i].load(Relaxed);
+                (c != 0).then(|| format!("{}:{c}", name(i)))
+            })
+            .collect();
+        tracing::info!(
+            "shapes of placed views: {n} ({} of buffers, {} of textures); words new shapes differed in from the nearest kept: {}; this one {:x?}, nearest {:x?}",
+            SHAPE_DIFFS[29].load(Relaxed),
+            SHAPE_DIFFS[30].load(Relaxed),
+            diffs.join(" "),
+            a,
+            b
+        );
     }
 }
 
@@ -1576,7 +1637,8 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        leave_padding_out(false, &mut resource, &mut desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1587,8 +1649,42 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        leave_padding_out(true, &mut resource, &mut desc);
         record(handle, View::Placed(true, resource, desc));
+    }
+}
+
+/// `VICTORY_VIEW_KEEP_PADDING=1`: placed views keep the padding words the
+/// title passes ([`leave_padding_out`]), as before.
+fn keep_padding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_KEEP_PADDING").is_some_and(|v| v == "1"))
+}
+
+/// Zeroes the padding words of a placed view's descriptions. The title
+/// leaves stack garbage there (seen: 0x7ff8, the top of a host pointer, and
+/// ever new low halves of addresses), so views alike but for it were each a
+/// shape of their own ([`Views`]): 616,806 shapes after six minutes of play,
+/// some 2,400 more every second, until the 4,194,304 that fit, and then a
+/// table entry for every view, never freed (1.2 GB). Nothing reads these
+/// words: in the resource description, 1 (before the 8-byte alignment) and
+/// 13 (after the flags, to the 8-byte size); in a shader resource view's,
+/// 3 (after the component mapping, before the 8-byte union); in a buffer
+/// view's, 9 (after its member of the union, in both kinds of view). An
+/// unordered access view's union begins at word 2: its word 3 is the high
+/// half of the first element.
+fn leave_padding_out(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
+    const BUFFER: u32 = 1;
+    if keep_padding() {
+        return;
+    }
+    (resource[1], resource[13]) = (0, 0);
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
     }
 }
 
@@ -1984,9 +2080,13 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // A resource description and a view no other test uses (their
+        // padding zero, as views keep it: `leave_padding_out`).
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
+        let resource = resource;
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2024,6 +2124,49 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// The shapes' leak: the title leaves stack garbage in the padding of a
+    /// placed view's descriptions; views alike but for it are one view, of
+    /// one shape. An unordered view's word 3 is no padding.
+    #[test]
+    fn placed_views_leave_padding_out() {
+        if !inline() || keep_padding() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // A raw buffer view of 0x48 elements, of a width no other test uses
+        // (from the game's log, garbage aside).
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        (resource[4], resource[6], resource[7], resource[9], resource[11]) = (0x5ee0_0120, 1, 0x1_0001, 1, 1);
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[6], desc[8]) = (0x27, 1, 0x1688, 0x48, 1);
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1[4] == 0x5ee0_0120).count();
+        create_placed_srv(null, &resource, &desc, at);
+        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        for garbage in [0x7ff8, 0x2803_b280, 9] {
+            let (mut r, mut d) = (resource, desc);
+            (r[1], r[13], d[3], d[9]) = (garbage, garbage, garbage, garbage);
+            create_placed_srv(null, &r, &d, at);
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{garbage:#x}");
+        }
+        assert_eq!(shapes(), 1, "one shape, garbage or none");
+        // Unordered: word 3 is the first element's high half and stays;
+        // word 9 is padding still.
+        let mut d = desc;
+        (d[3], d[9]) = (5, 0x7ff8);
+        create_placed_uav(null, &resource, &d, at);
+        d[9] = 0;
+        assert_eq!(view(at), Some(View::Placed(true, resource, d)));
+        // A texture view keeps word 9 (a member of its union may use it).
+        let mut t = desc;
+        (t[1], t[9]) = (4, 7);
+        create_placed_srv(null, &resource, &t, at);
+        assert_eq!(view(at), Some(View::Placed(false, resource, t)));
     }
 
     /// A released resource's views go stale; the same view of a new

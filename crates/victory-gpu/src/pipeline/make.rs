@@ -41,8 +41,13 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Was looked at by `crate::vram::probe`.
+    #[cfg(feature = "diagnostics")]
+    probed: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// The thread that makes it, while it does ([`boost`]).
+    maker: std::sync::atomic::AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -68,6 +73,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            probed: AtomicBool::new(false),
+            maker: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -162,8 +170,23 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
+    #[cfg(feature = "diagnostics")]
+    if crate::vram::probes()
+        && !p.probed.load(Ordering::Relaxed)
+        && let Some(Some(made)) = p.made.get()
+        && !p.probed.swap(true, Ordering::Relaxed)
+        && made.compute
+    {
+        let names: Vec<String> = p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect();
+        crate::vram::probe(&names.join("+"), &made.pso, &made.root);
+    }
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        #[cfg(feature = "diagnostics")]
+        if crate::vram::tracing() {
+            let names: Vec<String> = p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect();
+            crate::vram::first_use(&names.join("+"));
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -229,6 +252,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
+    hurry(p);
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -265,6 +289,36 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// `VICTORY_PIPELINE_BOOST=1` (off by default): a pipeline a draw waits for is
+/// made above the title's own threads' priority, and not at the lowest there
+/// is. With the processors nine tenths busy the workers got little of them
+/// while everything waited for what they made: 10 s of waiting in all for four
+/// pipelines (run RT2, 29/11).
+fn boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOST").is_some_and(|v| v == "1"))
+}
+
+/// A draw waits for `p`: whoever makes it already goes on faster. (It goes
+/// back to its own priority when it is done.)
+fn hurry(p: &Pending) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_SET_LIMITED_INFORMATION};
+    let maker = p.maker.load(Ordering::Acquire);
+    if maker == 0 || !boost() {
+        return;
+    }
+    // SAFETY: a thread of this process by its number; one that has ended, or
+    // ended and whose number is another's, at worst gets a priority it loses
+    // again.
+    unsafe {
+        if let Ok(thread) = OpenThread(THREAD_SET_LIMITED_INFORMATION, false, maker) {
+            let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+            let _ = CloseHandle(thread);
+        }
+    }
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -439,7 +493,37 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        let began = Instant::now();
+                        let hurried = boost();
+                        if hurried {
+                            use windows::Win32::System::Threading::*;
+                            // SAFETY: plain calls on our own thread.
+                            unsafe {
+                                p.maker.store(GetCurrentThreadId(), Ordering::Release);
+                                if p.used.load(Ordering::Relaxed) {
+                                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                                }
+                            }
+                        }
                         p.make();
+                        if hurried {
+                            use windows::Win32::System::Threading::*;
+                            p.maker.store(0, Ordering::Release);
+                            // SAFETY: as above.
+                            unsafe {
+                                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                            }
+                        }
+                        if p.used.load(Ordering::Relaxed) && crate::in_world() {
+                            tracing::info!(
+                                ms = began.elapsed().as_millis() as u64,
+                                boosted = hurried,
+                                key = p.key(),
+                                shaders = ?p.shaders,
+                                "a pipeline that a draw asked for was made in the world"
+                            );
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;

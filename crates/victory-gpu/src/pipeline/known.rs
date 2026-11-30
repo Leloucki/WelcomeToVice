@@ -246,6 +246,43 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The shaders of each pipeline known in `dir` (their stages and hashes, as
+/// the file has them), in the order of [`keys`].
+pub fn shader_sets(dir: &Path) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, e| all.push(shader_set(e).unwrap_or_default().to_vec()));
+    all
+}
+
+fn shader_set(entry: &[u8]) -> Option<&[u8]> {
+    let count = usize::from(*entry.get(16)?);
+    entry.get(17..17 + count * 33)
+}
+
+#[cfg(test)]
+mod set_tests {
+    /// An entry's shaders are what stands between its key and its state.
+    #[test]
+    fn an_entrys_shaders_are_told_apart_from_its_state() {
+        let entry = |hash: u8, state: &[u8]| {
+            let mut e = vec![7u8; 16];
+            e.push(2);
+            for stage in [0u8, 1] {
+                e.push(stage);
+                e.extend([hash; 32]);
+            }
+            e.extend(state);
+            e
+        };
+        let (a, b, c) = (entry(1, &[1, 2, 3]), entry(1, &[9]), entry(2, &[1, 2, 3]));
+        assert_eq!(super::shader_set(&a), super::shader_set(&b));
+        assert_ne!(super::shader_set(&a), super::shader_set(&c));
+        assert_eq!(super::shader_set(&a).map(<[u8]>::len), Some(66));
+        assert_eq!(super::shader_set(&a[..40]), None);
+        assert_eq!(super::shader_set(&[]), None);
+    }
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {

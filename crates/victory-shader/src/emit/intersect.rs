@@ -24,9 +24,34 @@
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
+//!
+//! # With the host's own ray tracing (`VICTORY_RT_CORES=1`)
+//!
+//! The title's programs stay as they are; the test of a box node answers
+//! with the way the host's ray query found ([`Lower::bvh_cores`]). A walk as
+//! the title's loops make it (the host's scene is the title's top-level
+//! structure made again for the card, `victory-gpu`'s `rt.rs`):
+//!
+//! ```text
+//! the top level's root (the address its header's dword 12 names):
+//!     the query begins with this ray and goes on to its first candidate.
+//!     children: the candidate's instance (kind 6), and CONTINUE: go on from here
+//!     (none: nothing is hit)
+//! CONTINUE (pointer 5: the header itself, which is no node):
+//!     the ray got shorter since: the loop took the candidate, which is committed;
+//!     the query goes on. children: as above
+//! any other box node (the bottom level's root): one child, the candidate's leaf
+//! a triangle: the candidate's distance and barycentrics, a miss for the other triangle of the leaf
+//! ```
+//!
+//! What a candidate is worth (the instance's mask, the side, transparency)
+//! the title's loop decides itself, as ever: every triangle is a candidate.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::super::bitcode::Tag;
+use super::super::shader::{MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_MEMORY, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_SCENE};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
+use crate::native::RootType;
 use crate::resource::BvhNodes;
 
 #[cfg(test)]
@@ -50,6 +75,35 @@ enum NodeAt {
     /// whether there is a copy.
     Memory { handle: V, byte: V, low: V, high: V, mapped: V },
 }
+
+/// What a program asks of the host's own ray tracing: its one ray query,
+/// and the scenes it may walk.
+#[derive(Default)]
+pub(super) struct Rays {
+    query: Option<V>,
+    scenes: Vec<Scene>,
+}
+
+/// A structure of the title's that a program is given by a view (at `dword`
+/// of the table of root parameter `slot`), and the host's scene of it.
+#[derive(Clone, Copy)]
+struct Scene {
+    slot: u8,
+    dword: u32,
+    /// The structure's title address and its root node's (low, high).
+    base: (V, V),
+    root: (V, V),
+    /// The scene's view heap slot, and whether there is one.
+    view: V,
+    there: V,
+}
+
+/// More scenes than this: the program's tests are emulated.
+const SCENES: usize = 6;
+
+/// The pointer that stands for the rest of a walk: kind 5 (a box node) at
+/// the start of the top-level structure, where its header is.
+const CONTINUE: u32 = 5;
 
 /// The ray operands, as floats.
 struct Ray {
@@ -161,6 +215,14 @@ impl<'a> Lower<'a> {
                     *w = self.i32_of(v)?;
                 }
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                if crate::emit::rt_cores() && self.scenes() {
+                    let mask = self.instance_mask(inst.machine.offset);
+                    let results = self.bvh_cores(pointer, (low, high), &ray, mask, guard);
+                    for (k, &r) in results.iter().enumerate() {
+                        self.write(inst, Reg::V(dst + k as u8), r, guard);
+                    }
+                    return Ok(());
+                }
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
@@ -221,6 +283,327 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// The scenes of the structures the program has been given so far
+    /// (every structure a walk begins in is one of those whose address was
+    /// read before it); false when there are none, or too many.
+    fn scenes(&mut self) -> bool {
+        let views: Vec<(u8, u32)> = self
+            .user_reads
+            .values()
+            .filter(|u| u.root == RootType::Other(USER_VIEW_ADDRESS))
+            .map(|u| (u.slot, u.dword))
+            .collect();
+        if views.is_empty() || views.len() > SCENES {
+            return false;
+        }
+        for (slot, dword) in views {
+            if !self.rays.scenes.iter().any(|s| (s.slot, s.dword) == (slot, dword)) {
+                let scene = self.scene(slot, dword);
+                self.rays.scenes.push(scene);
+            }
+        }
+        true
+    }
+
+    /// The scene of the structure the view at `dword` of root parameter
+    /// `slot` names; its root's address is read in the entry block.
+    fn scene(&mut self, slot: u8, dword: u32) -> Scene {
+        let low = self.host_word(RootType::Other(USER_VIEW_ADDRESS), slot, dword);
+        let high = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), slot, dword);
+        let view = self.host_word(RootType::Other(USER_VIEW_SCENE), slot, dword);
+        let heap = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let at = std::mem::replace(&mut self.cur, self.s.entry);
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        // As the title's code takes it: 40 bits, on 256 bytes.
+        let (k_low, k_high) = (self.s.m.i32(0xffff_ff00), self.s.m.i32(0xff));
+        let low = self.s.m.bin(c, Bin::And, low, k_low);
+        let high = self.s.m.bin(c, Bin::And, high, k_high);
+        let none = self.s.m.i32(u32::MAX);
+        let there = self.s.m.cmp(c, pred::NE, view, none);
+        // The header's dword 12 ([`Lower::memory`] without the fault note:
+        // the program reads that dword itself, too).
+        let k16 = self.s.m.i32(16);
+        let page = self.s.m.bin(c, Bin::LShr, low, k16);
+        let top = self.s.m.bin(c, Bin::Shl, high, k16);
+        let page = self.s.m.bin(c, Bin::Or, page, top);
+        let last = self.s.m.i32(MEMORY_PAGES - 1);
+        let page = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        self.s.m.tag(page, Tag::Clamp);
+        let k3 = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, page, k3);
+        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let (iu, two, one, align) =
+            (self.s.m.undef(i32t), self.s.m.i8(3), self.s.m.i8(1), self.s.m.i32(4));
+        let entry = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[directory, byte, iu, two, align],
+        );
+        let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+        let (copy, start) = (self.as_int(copy), self.as_int(start));
+        let numbers = self.s.m.i32(!MEMORY_READ_ONLY);
+        let copy = self.s.m.bin(c, Bin::And, copy, numbers);
+        let from = self.s.m.bin(c, Bin::Add, heap, copy);
+        let handle = self.s.heap_handle(c, from, false, false, (11 | 0x1000, 0));
+        let k64k = self.s.m.i32(0xffff);
+        let within = self.s.m.bin(c, Bin::And, low, k64k);
+        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        let k48 = self.s.m.i32(48);
+        let byte = self.s.m.bin(c, Bin::Add, byte, k48);
+        let word = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[handle, byte, iu, one, align],
+        );
+        let word = self.s.m.extract(c, word, 0);
+        let word = self.as_int(word);
+        // (pointer >> 3) << 6 past the base.
+        let bits = self.s.m.i32(0x1fff_fff8);
+        let offset = self.s.m.bin(c, Bin::And, word, bits);
+        let offset = self.s.m.bin(c, Bin::Shl, offset, k3);
+        let root = self.s.m.bin(c, Bin::Add, low, offset);
+        let wrapped = self.s.m.cmp(c, pred::IULT, root, low);
+        let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+        let root_high = self.s.m.bin(c, Bin::Add, high, carry);
+        self.cur = at;
+        Scene {
+            slot,
+            dword,
+            base: (low, high),
+            root: (root, root_high),
+            view,
+            there,
+        }
+    }
+
+    /// The program's ray query, made in the entry block.
+    fn ray_query(&mut self) -> V {
+        if let Some(q) = self.rays.query {
+            return q;
+        }
+        let (entry, i32t) = (self.s.entry, self.s.t.i32);
+        let no_flags = self.s.m.i32(0);
+        let q = self.s.op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[no_flags]);
+        self.s.flags |= flags::RAYTRACING_1_1;
+        self.rays.query = Some(q);
+        q
+    }
+
+    /// The instances the loop around the node test at `offset` takes, as a
+    /// mask: what the code after it looks for in the first of the four
+    /// dwords it loads from byte 48 of an instance (its id and mask), where
+    /// that is a number in the code; else all of them (the loop refuses the
+    /// rest itself).
+    fn instance_mask(&self, offset: usize) -> u32 {
+        let mut after: Vec<&Inst> = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| (offset + 1..offset + 0x400).contains(&i.machine.offset))
+            .collect();
+        after.sort_by_key(|i| i.machine.offset);
+        let mut word = None;
+        for i in after {
+            let Some(reg) = word else {
+                if i.name() == "global_load_dwordx4"
+                    && let Fields::Flat {
+                        dst: Some(Operand::Vector { reg, .. }),
+                        ..
+                    } = &i.fields
+                {
+                    word = Some(*reg);
+                }
+                continue;
+            };
+            let Fields::Valu(v) = &i.fields else { continue };
+            if !v
+                .src
+                .iter()
+                .any(|s| matches!(s, Operand::Vector { reg: r, .. } if *r == reg))
+            {
+                continue;
+            }
+            let number = v.src.iter().find_map(|s| match *s {
+                Operand::Literal(n) => Some(n),
+                Operand::Const(code @ 128..=192) => Some(u32::from(code) - 128),
+                _ => None,
+            });
+            return match (i.name(), number) {
+                ("v_and_b32", Some(n)) if n != 0 && n & 0x00ff_ffff == 0 => n >> 24,
+                ("v_lshrrev_b32", Some(n @ 24..=31)) => 1 << (n - 24),
+                _ => 0xff,
+            };
+        }
+        0xff
+    }
+
+    /// The node test asked of the host's own ray tracing (the module's
+    /// comment): the four result dwords.
+    fn bvh_cores(
+        &mut self,
+        pointer: V,
+        (low, high): (V, V),
+        ray: &Ray,
+        mask: u32,
+        guard: Option<V>,
+    ) -> Vec<V> {
+        let query = self.ray_query();
+        let scenes = self.rays.scenes.clone();
+        let (i32t, f32t, i1t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let head = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k1, k3, k4, k6, k7) = (k(self, 1), k(self, 3), k(self, 4), k(self, 6), k(self, 7));
+        let none = k(self, bvh::NONE);
+        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
+        let [boxes, leaf, triangle, root, begin, later, resume, commit, advance, found, inside, join]: [usize; 12] =
+            std::array::from_fn(|_| self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(is_box, boxes, leaf));
+        self.s.m.terminate(leaf, Term::CondBr(is_triangle, triangle, join));
+
+        // Which box: the root of a scene, the rest of a walk, or a box
+        // inside an instance.
+        let off = self.s.m.bool(false);
+        let (mut at_root, mut at_base, mut there, mut view) = (off, off, off, none);
+        for s in &scenes {
+            let same = |l: &mut Self, (a, b): (V, V)| {
+                let x = l.s.m.cmp(boxes, pred::EQ, low, a);
+                let y = l.s.m.cmp(boxes, pred::EQ, high, b);
+                l.s.m.bin(boxes, Bin::And, x, y)
+            };
+            let here = same(self, s.root);
+            let base = same(self, s.base);
+            view = self.s.m.select(boxes, here, s.view, view);
+            there = self.s.m.select(boxes, here, s.there, there);
+            at_root = self.s.m.bin(boxes, Bin::Or, at_root, here);
+            at_base = self.s.m.bin(boxes, Bin::Or, at_base, base);
+        }
+        self.s.m.terminate(boxes, Term::CondBr(at_root, root, later));
+        self.s.m.terminate(root, Term::CondBr(there, begin, join));
+        self.s.m.terminate(later, Term::CondBr(at_base, resume, inside));
+
+        // A walk begins. All triangles are candidates; no procedural
+        // primitives.
+        self.cur = begin;
+        let scene = self.s.heap_handle(begin, view, false, true, (16, 0));
+        let (ray_flags, taken) = (k(self, 0x202), k(self, mask));
+        let fzero = self.s.m.f32(0);
+        let most = self.binary(35, ray.extent, fzero);
+        let [ox, oy, oz] = ray.origin;
+        let [dx, dy, dz] = ray.direction;
+        self.s.op(
+            begin,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[query, scene, ray_flags, taken, ox, oy, oz, fzero, dx, dy, dz, most],
+        );
+        self.s.m.terminate(begin, Term::Br(advance));
+
+        // It goes on: the ray is as short as the candidate was far when the
+        // loop took it.
+        let t = self.s.op(resume, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 199, &[query]);
+        let took = self.s.m.cmp(resume, pred::OLE, ray.extent, t);
+        self.s.m.terminate(resume, Term::CondBr(took, commit, advance));
+        self.s.op(
+            commit,
+            "rayQuery_CommitNonOpaqueTriangleHit",
+            Attr::NoUnwind,
+            void,
+            182,
+            &[query],
+        );
+        self.s.m.terminate(commit, Term::Br(advance));
+
+        let more = self.s.op(advance, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[query]);
+        self.s.m.terminate(advance, Term::CondBr(more, found, join));
+        // The instance's own id is its node's place in the title's structure.
+        let id = self.s.op(found, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 202, &[query]);
+        let instance = self.s.m.bin(found, Bin::Shl, id, k3);
+        let instance = self.s.m.bin(found, Bin::Or, instance, k6);
+        let rest = k(self, CONTINUE);
+        self.s.m.terminate(found, Term::Br(join));
+
+        // The leaf: two triangles each, from the leaves' place on, which the
+        // host keeps in the instance.
+        let place = |l: &mut Self, c: usize| {
+            let triangle = l.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 204, &[query]);
+            let which = l.s.m.bin(c, Bin::And, triangle, k1);
+            (triangle, which)
+        };
+        let (number, which) = place(self, inside);
+        let first = self.s.op(inside, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 214, &[query]);
+        let half = self.s.m.bin(inside, Bin::LShr, number, k1);
+        let node = self.s.m.bin(inside, Bin::Add, first, half);
+        let node = self.s.m.bin(inside, Bin::Shl, node, k3);
+        let way = self.s.m.bin(inside, Bin::Or, node, which);
+        self.s.m.terminate(inside, Term::Br(join));
+
+        // The triangle: what the query says of the candidate. (The loop
+        // looks at the leaf's other triangle too.)
+        let c = triangle;
+        self.cur = c;
+        let (_, which) = place(self, c);
+        let same = self.s.m.cmp(c, pred::EQ, which, kind);
+        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 199, &[query]);
+        let (i8_0, i8_1) = (self.s.m.i8(0), self.s.m.i8(1));
+        let u = self.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, 193, &[query, i8_0]);
+        let v = self.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, 193, &[query, i8_1]);
+        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::NoUnwind, i1t, 191, &[query]);
+        let (plus, minus) = (self.s.m.f32(1f32.to_bits()), self.s.m.f32((-1f32).to_bits()));
+        let det = self.s.m.select(c, front, plus, minus);
+        let numerators = [t, u, v].map(|x| self.s.m.bin(c, Bin::Mul, x, det));
+        let out = [numerators[0], det, numerators[1], numerators[2]];
+        let hit: Vec<V> = (0..4)
+            .map(|n| {
+                let miss = self.s.m.f32(bvh::MISS[n].to_bits());
+                let f = self.s.m.select(c, same, out[n], miss);
+                self.as_int(f)
+            })
+            .collect();
+        self.s.m.terminate(c, Term::Br(join));
+
+        self.cur = join;
+        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let mut results = Vec::with_capacity(4);
+        for n in 0..4 {
+            let phi = self.s.m.phi(join, i32t);
+            let child = match n {
+                0 => instance,
+                1 => rest,
+                _ => none,
+            };
+            let only = if n == 0 { way } else { none };
+            self.s.m.set_phi(
+                phi,
+                vec![
+                    (none, root),
+                    (none, advance),
+                    (child, found),
+                    (only, inside),
+                    (hit[n], triangle),
+                    (other[n], leaf),
+                ],
+            );
+            results.push((phi, zero));
+        }
+        self.end_guarded(gate, &results)
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the

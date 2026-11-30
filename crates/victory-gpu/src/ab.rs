@@ -5,6 +5,10 @@
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
 //! named here does not go by its own variable any more.
+//! `VICTORY_AB_GRAY=1`: the combinations come in Gray's order, so that a phase
+//! differs from the one before it in one switch alone and what is compared is
+//! next to each other (a play goes from place to place; in counting order the
+//! third switch's phases lie four apart).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -26,11 +30,33 @@ fn asked() -> Option<&'static Asked> {
     ASKED.get_or_init(|| parse(&std::env::var("VICTORY_AB").ok()?)).as_ref()
 }
 
+/// Which of `count` switches are on in phase `number`, a bit each.
+fn combination(number: u64, count: usize, gray: bool) -> u32 {
+    let n = (number % (1 << count)) as u32;
+    if gray { n ^ n >> 1 } else { n }
+}
+
+fn gray() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AB_GRAY").is_some_and(|v| v == "1"))
+}
+
+/// Of frames in order of their length: the 99th of a hundred, the longest, and
+/// how many took more than 50 and more than 100 ms.
+fn tail(sorted: &[f32]) -> (f32, f32, usize, usize) {
+    let over = |ms: f32| sorted.len() - sorted.partition_point(|&f| f <= ms);
+    (sorted.get(sorted.len() * 99 / 100).copied().unwrap_or(0.0), sorted.last().copied().unwrap_or(0.0), over(50.0), over(100.0))
+}
+
 /// The switches that are on now, a bit each.
 static BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `switch` is on now, if it is one of those that change.
 pub(crate) fn pick(switch: &str) -> Option<bool> {
+    // (The menu's word stands before a run's phases.)
+    if let Some(on) = crate::live::switch(switch) {
+        return Some(on);
+    }
     bit(switch).map(on)
 }
 
@@ -94,12 +120,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     if number == p.number {
         return;
     }
-    let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
+    let bits = |number: u64| combination(number, asked.switches.len(), gray());
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
+    let (p99, longest, over_50, over_100) = tail(&p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; p99 {p99:.1}, longest {longest:.1}, over 50 ms {over_50}, over 100 ms {over_100}",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -127,5 +154,33 @@ mod tests {
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+    }
+
+    /// Counting order has bit n in the phases whose number has it; in Gray's
+    /// each phase differs from the one before in one switch, the first from
+    /// the last too, and all combinations come.
+    #[test]
+    fn phases_come_in_the_order_asked_for() {
+        assert_eq!((0..5).map(|n| combination(n, 2, false)).collect::<Vec<_>>(), [0, 1, 2, 3, 0]);
+        assert_eq!((0..5).map(|n| combination(n, 2, true)).collect::<Vec<_>>(), [0, 1, 3, 2, 0]);
+        for count in 1..=5 {
+            let mut seen = std::collections::HashSet::new();
+            for n in 0..1 << count {
+                let (a, b) = (combination(n, count, true), combination(n + 1, count, true));
+                assert_eq!((a ^ b).count_ones(), 1);
+                assert!(seen.insert(a) && a < 1 << count);
+            }
+        }
+    }
+
+    #[test]
+    fn a_phases_tail_is_its_longest_frames() {
+        assert_eq!(tail(&[]), (0.0, 0.0, 0, 0));
+        let mut frames: Vec<f32> = (0..200).map(|i| 20.0 + i as f32 / 10.0).collect();
+        frames.extend([50.0, 50.1, 100.0, 180.0]);
+        summary(&mut frames);
+        let (p99, longest, over_50, over_100) = tail(&frames);
+        assert_eq!((longest, over_50, over_100), (180.0, 3, 1));
+        assert!(p99 >= 50.0);
     }
 }

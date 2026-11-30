@@ -548,6 +548,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// Requests being run.
+    at_work: usize,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -613,6 +615,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    at_work: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -772,14 +775,66 @@ pub(crate) mod stream_log {
 }
 
 /// A worker: runs the next read of the most deserving queue.
+/// `VICTORY_DSTORAGE_PRIORITY=below` or `lowest` (nothing unset): the
+/// workers run at that priority once the world is on the screen (while it
+/// loads nothing is in their way). Frames with two or more of them at work
+/// were 13 to 18% of all and 41 to 64% of those over 90 ms (runs DS1 to
+/// DS3); whether they are the cause is not known.
+fn world_priority(v: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
+    match v?.trim() {
+        "below" => Some(THREAD_PRIORITY_BELOW_NORMAL),
+        "lowest" => Some(THREAD_PRIORITY_LOWEST),
+        _ => None,
+    }
+}
+
+/// `VICTORY_DSTORAGE_WORLD=<n>` (nothing unset): that many workers at most
+/// run reads at once while the world is on the screen (all of them while it
+/// loads). They come in bursts: none of them most of the time, eight and more
+/// for 4 to 6% of it, with frames of 62 to 77 ms in the middle (runs DS1 to
+/// DS3). `VICTORY_AB` switches it in diagnostics builds (4 without a number).
+fn world_workers() -> Option<usize> {
+    static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| workers_asked(std::env::var("VICTORY_DSTORAGE_WORLD").ok().as_deref()));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = victory_gpu::ab_on("VICTORY_DSTORAGE_WORLD") {
+        return on.then(|| asked.unwrap_or(4));
+    }
+    asked
+}
+
+fn workers_asked(v: Option<&str>) -> Option<usize> {
+    v?.trim().parse().ok().filter(|n| (1..=64).contains(n))
+}
+
 fn work(scheduler: &'static Scheduler) {
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    let mut priority = *PRIORITY.get_or_init(|| world_priority(std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().as_deref()));
     let mut lanes = scheduler.lock();
     loop {
+        // (Whoever finishes goes on with the next one itself.)
+        let most = if victory_gpu::in_world() { world_workers() } else { None };
+        if most.is_some_and(|n| lanes.at_work >= n) {
+            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
         let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        lanes.at_work += 1;
         drop(lanes);
+        if priority.is_some()
+            && victory_gpu::in_world()
+            && let Some(p) = priority.take()
+        {
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                SetThreadPriority(GetCurrentThread(), p);
+            }
+        }
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
@@ -791,6 +846,7 @@ fn work(scheduler: &'static Scheduler) {
             traced.end(&job, &result);
         }
         lanes = scheduler.lock();
+        lanes.at_work -= 1;
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
@@ -816,7 +872,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -1420,7 +1476,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")).inspect(|&n| retouch(&mut out[..n])),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1429,6 +1485,91 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// `VICTORY_TC_SET=<name>=<value>[,<name>=<value>..]` (nothing unset; the
+/// settings menu's distance of detail is `lod_mult` here): the title's time-of-day tables are XML text with one element per
+/// variable and a number per key frame (`<lod_mult> 1.0000 ... </lod_mult>`).
+/// The numbers of the named variables are written over in what is inflated,
+/// with as many characters; the files are as they were.
+fn retouch(out: &mut [u8]) {
+    use std::sync::OnceLock;
+    static SET: OnceLock<Vec<(Vec<u8>, f32)>> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_TC_SET").unwrap_or_default();
+        let set: Vec<(Vec<u8>, f32)> = text
+            .split(',')
+            .filter_map(|e| {
+                let (name, value) = e.split_once('=')?;
+                Some((format!("<{}>", name.trim()).into_bytes(), value.trim().parse().ok()?))
+            })
+            .collect();
+        if !set.is_empty() {
+            tracing::info!(text, "variables of the title's time-of-day tables are written over as they load (VICTORY_TC_SET)");
+        }
+        set
+    });
+    // The tables are plain text: anything else is told by its first bytes.
+    if set.is_empty() || out.len() < 64 || !out[..64].iter().all(|b| matches!(b, 9 | 10 | 13 | 32..=126)) {
+        return;
+    }
+    for (tag, value) in set {
+        let mut at = 0;
+        let mut done = 0u32;
+        while let Some(i) = find(&out[at..], tag).map(|i| at + i) {
+            let from = i + tag.len();
+            let Some(end) = out[from..].iter().position(|&b| b == b'<').map(|e| from + e) else { break };
+            done += u32::from(write_numbers(&mut out[from..end], *value) >= 13);
+            at = end;
+        }
+        if done > 0 {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                tracing::info!(name = %String::from_utf8_lossy(tag), value, lists = done, "time-of-day numbers written over");
+            }
+        }
+    }
+}
+
+fn find(text: &[u8], what: &[u8]) -> Option<usize> {
+    text.windows(what.len()).position(|w| w == what)
+}
+
+/// The numbers of a list (`" 1.0000 1.0000"`) written over by `value` with as
+/// many characters each; how many. A list of fewer than thirteen is left.
+fn write_numbers(list: &mut [u8], value: f32) -> usize {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].is_ascii_digit() || list[i] == b'-' {
+            let from = i;
+            while i < list.len() && !list[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            spans.push((from, i));
+        } else {
+            i += 1;
+        }
+    }
+    if spans.len() < 13 {
+        return 0;
+    }
+    for &(from, to) in &spans {
+        let width = to - from;
+        let mut text = None;
+        for decimals in (0..=6).rev() {
+            let t = format!("{value:.decimals$}");
+            if t.len() <= width {
+                text = Some(t);
+                break;
+            }
+        }
+        let Some(text) = text else { return 0 };
+        list[from..to].fill(b' ');
+        let at = to - text.len();
+        list[at..to].copy_from_slice(text.as_bytes());
+    }
+    spans.len()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1899,6 +2040,20 @@ mod tests {
         assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
     }
 
+    /// Numbers of a list are written over with as many characters, and lists
+    /// that are not key frames are left.
+    #[test]
+    fn time_of_day_numbers_are_written_over() {
+        let mut list = b" 1.0000 1.0000 4.0000 -1.0000 1.0000 1.0000 1.0000 1.0000 1.0000 1.0000 1.0000 1.0000 1.0000 ".to_vec();
+        let was = list.len();
+        assert_eq!(super::write_numbers(&mut list, 0.6), 13);
+        assert_eq!(list.len(), was);
+        assert!(list.starts_with(b" 0.6000 0.6000 0.6000 0.60000 0.6000"), "{}", String::from_utf8_lossy(&list));
+        let mut short = b" 0.600000 0.000000".to_vec();
+        assert_eq!(super::write_numbers(&mut short, 2.0), 0);
+        assert_eq!(short, b" 0.600000 0.000000");
+    }
+
     fn compress_zlib(plain: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; zlib_rs::compress_bound(plain.len())];
         let (packed, rc) =
@@ -2202,6 +2357,16 @@ mod tests {
         }
     }
 
+    /// How many at most: a whole number of workers; anything else, no limit.
+    #[test]
+    fn the_worlds_workers_are_a_number() {
+        assert_eq!(super::workers_asked(None), None);
+        assert_eq!(super::workers_asked(Some(" 4 ")), Some(4));
+        for none in ["", "0", "65", "x", "-1"] {
+            assert_eq!(super::workers_asked(Some(none)), None, "{none}");
+        }
+    }
+
     /// Lanes without workers: what `start` picks, and when statuses land.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
@@ -2210,6 +2375,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            at_work: 0,
             starved: false,
             clock: [0; 3],
             now: 0,

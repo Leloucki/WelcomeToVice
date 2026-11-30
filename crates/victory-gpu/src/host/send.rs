@@ -24,7 +24,11 @@ use crate::shadow::Shadow;
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+    // (With `crate::shadow::plain_sides` always: the card cannot read the
+    // CPU's sides, so every send comes from memory of the submission's own.)
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0") || crate::shadow::plain_sides() || crate::shadow::plain_memory()
+    })
 }
 
 /// Runs up to this many bytes go as pairs.
@@ -120,7 +124,22 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() || tight() { 256 << 20 } else { 768 << 20 }
+}
+
+/// Whether the memory is made to the size asked for in steps of 4 MiB, not
+/// by doubles of at least 8 MiB, and at most 256 MiB is kept, not 768
+/// (`VICTORY_SEND_TIGHT=1`; off by default; A/B-able): ~1.7 MB a submission
+/// on average, each flight holding its memory until it has run, and 29
+/// buffers of 64 MiB made, 1.86 GB of write-combined memory of the PC's
+/// ~11.4 (memory map, run abBG0).
+fn tight() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SEND_TIGHT") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_TIGHT").is_some_and(|v| v == "1"))
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -145,7 +164,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = if tight() { size.max(4 << 20).next_multiple_of(4 << 20) } else { size.max(8 << 20).next_power_of_two() };
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -194,10 +213,15 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    // Without the pass that stores pairs, every run is a copy of its own:
+    // with `crate::shadow::plain_sides` there is no other way up.
+    let paired = pass(host).is_some();
+    if !paired && !crate::shadow::plain_sides() && !crate::shadow::plain_memory() {
+        return None;
+    }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let short = |&(a, b): &(usize, usize)| paired && short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {

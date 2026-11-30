@@ -52,13 +52,15 @@ macro_rules! asked_for {
             }
             Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
         });
-        match *asked {
+        if let Some(on) = crate::live::switch($name) {
+            on
+        } else { match *asked {
             Ok(on) => on,
             #[cfg(feature = "diagnostics")]
             Err(bit) => crate::ab::on(bit),
             #[cfg(not(feature = "diagnostics"))]
             Err(_) => false,
-        }
+        } }
     }};
 }
 

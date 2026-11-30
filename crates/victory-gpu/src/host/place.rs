@@ -62,6 +62,12 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether the list copies from upload memory the source's bytes are put
+    /// into on the CPU at submission (not out of a host copy shaders write).
+    pub(super) fn from_upload(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -115,8 +121,7 @@ pub(super) enum Waits {
 /// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
 /// before.)
 pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
-    static ALL: OnceLock<bool> = OnceLock::new();
-    let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
+    let all = all_readers();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let waits = |p: &Placed| matches!(p.waits(written), Waits::ForReaders);
     if all {
@@ -156,6 +161,12 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
             read
         })
     })
+}
+
+/// `VICTORY_PLACED_READERS=0` ([`read_by`]): readers ahead of a copy count.
+pub(super) fn all_readers() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"))
 }
 
 /// Diagnostics: the steps found reading what a copy at its place writes
@@ -285,6 +296,9 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        if placed_asked() {
+            crate::watch::will_land(dst, len);
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -295,6 +309,7 @@ impl HostList {
         }));
         deferred.title_written();
         self.changed_something();
+        self.folds_moved();
         true
     }
 

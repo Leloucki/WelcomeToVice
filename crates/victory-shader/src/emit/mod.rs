@@ -107,6 +107,8 @@ mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
+mod halves_tests;
+#[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
@@ -122,7 +124,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_SCENE,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -182,6 +184,69 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+/// `VICTORY_LDS_REGIONS=1`: a console wave64 program with LDS goes to host
+/// waves of 32 also when a lane branch both reads and writes LDS, where one
+/// lane alone runs it or its reads and writes keep apart (see `lower.rs`'s
+/// `lds_meetings`). Off by default. Part of the translation: the shader
+/// cache keys on it when on (`victory-gpu`'s does).
+pub fn lds_regions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LDS_REGIONS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_RT_CORES=1` with `VICTORY_BVH_BUILDER=1` (off by default): programs
+/// that walk the title's ray-tracing structures ask the host's own ray tracing
+/// for the way instead of testing the boxes (`intersect.rs`). Part of the
+/// translation of those programs alone ([`walks_structures`]): the shader
+/// cache keys on it for them. (Without the builder there is nothing to walk.)
+pub fn rt_cores() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RT_CORES_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        on("VICTORY_RT_CORES") && on("VICTORY_BVH_BUILDER")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`rt_cores`].
+    pub(crate) static RT_CORES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the container holds a compute program with the node test
+/// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`): some dword of its
+/// code looks like the instruction's first. (A program without it may be
+/// taken for one; its translation is then kept twice, the same.)
+pub fn walks_structures(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return false;
+    };
+    // (The program's kind, in the part's first dword: 5 compute.)
+    if part.data.get(2..4) != Some(&5u16.to_le_bytes()) {
+        return false;
+    }
+    crate::native_programs(part.data).is_ok_and(|programs| {
+        programs.iter().any(|p| {
+            p.code
+                .chunks_exact(4)
+                .any(|d| is_node_test(u32::from_le_bytes([d[0], d[1], d[2], d[3]])))
+        })
+    })
+}
+
+/// MIMG (bits 31:26), opcode 0xe6 or 0xe7 (bits 24:18 and, for the eighth,
+/// bit 0), all four results (bits 11:8).
+fn is_node_test(w: u32) -> bool {
+    w >> 26 == 0x3c && ((w >> 18 & 0x7f) | (w & 1) << 7) >> 1 == 0x73 && w >> 8 & 0xf == 0xf
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -354,6 +419,15 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Table descriptors (root parameter, dword in the table) through which
+    /// the shader moves 16-bit halves as unsigned integers, in order: its d16
+    /// typed accesses, and its typed loads read only as halves, at places it
+    /// reaches for nothing else (`lower::halves`). On the console the 16
+    /// bits move as they are through a 16-bit float view and a 16-bit
+    /// integer one alike; the host shows a 16-bit float or signed buffer
+    /// view at these places as the unsigned format of the same layout.
+    /// Empty with `VICTORY_HALF_VIEWS=0`.
+    pub half_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -827,6 +901,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
     };
     Ok((shader, wave_size))
 }
@@ -1697,6 +1772,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1709,6 +1785,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2318,6 +2395,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2453,6 +2531,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2600,6 +2679,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3016,6 +3096,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

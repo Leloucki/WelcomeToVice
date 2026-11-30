@@ -332,3 +332,57 @@ mod tests {
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
     }
 }
+
+/// The threads [`submit_priority`] raises: the submitting one, and those it
+/// waits for (the refreshes' helpers, the copy-back's relay and landing, the
+/// sending beside it).
+#[derive(Clone, Copy)]
+pub(crate) enum Role {
+    Submit,
+    Helper,
+}
+
+/// `VICTORY_SUBMIT_PRIORITY=1` (off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs): the submitting thread at the highest of
+/// the normal priorities (+2, instead of above normal) and the threads it
+/// waits for above normal (instead of normal). The PC's processor is ~86%
+/// busy in the world, and the chain a frame comes out of had ~4.8 ms of
+/// threads woken and waiting for a core (runs M1/M2, 28/11).
+pub(crate) fn submit_priority() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_PRIORITY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SUBMIT_PRIORITY"))
+}
+
+/// Called in the loop of a thread of `role`: its priority as
+/// [`submit_priority`] wants it now (set again only when that changes).
+pub(crate) fn apply_priority(role: Role) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+    thread_local! {
+        static SET: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let raised = submit_priority();
+    let want = if raised { 2 } else { 1 };
+    if SET.get() == want {
+        return;
+    }
+    let first = SET.get() == 0;
+    SET.set(want);
+    if first && !raised {
+        // (As it was started.)
+        return;
+    }
+    let priority = match (role, raised) {
+        (Role::Submit, true) => THREAD_PRIORITY_HIGHEST,
+        (Role::Submit, false) => THREAD_PRIORITY_ABOVE_NORMAL,
+        (Role::Helper, true) => THREAD_PRIORITY_ABOVE_NORMAL,
+        (Role::Helper, false) => THREAD_PRIORITY_NORMAL,
+    };
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
