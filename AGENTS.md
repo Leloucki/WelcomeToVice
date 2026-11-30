@@ -119,6 +119,86 @@ cargo test --workspace --all-features --locked -- --test-threads=1
   cache.** Em 16 GB de RAM isso engasga ou derruba o jogo e estraga a medida.
   Um processo pesado de cada vez.
 
+## Do zero até o jogo rodando
+
+O caminho inteiro, na ordem em que foi feito no PC deste fork. Faça um passo de
+cada vez, mostre a saída à pessoa e só siga quando o passo anterior deu certo.
+Nada aqui baixa arquivo do jogo: a pessoa aponta para a cópia dela.
+
+**1. Preparar o Windows.** Instale o Rust pelo rustup
+(`winget install --id Rustlang.Rustup -e`) e as ferramentas de compilação MSVC
+(Visual Studio ou Build Tools, com "Desenvolvimento para desktop com C++"). Com
+16 GB de RAM, aumente o arquivo de paginação do Windows (aqui: 49 a 64 GB); sem
+isso o jogo cai com o erro 1455 em `crashes.log`. Driver de vídeo atualizado.
+
+**2. Baixar e configurar.**
+
+```powershell
+git clone https://github.com/oliedevofc/WelcomeToVice
+cd WelcomeToVice
+copy victory.example.toml victory.toml
+```
+
+Em `victory.toml`, `game_dir` é a pasta da cópia da pessoa; `cache_dir` e
+`data_dir` são pastas vazias num disco com espaço. As três **fora** do
+repositório. Confira com `cargo run -p victory -- config`: nenhuma linha pode
+dizer "does not exist" nem "POLICY VIOLATION".
+
+**3. Gerar o executável.**
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+```
+
+Sai em `target\diag\victory.exe`. A primeira vez baixa as dependências e leva
+alguns minutos. É este o build que se usa e se mede; não mude de pasta nem de
+nome.
+
+**4. Traduzir os shaders** (uma vez, e de novo quando `TRANSLATOR_VERSION`
+mudar; cerca de 10 minutos aqui):
+
+```powershell
+target\diag\victory.exe shaders
+```
+
+Sem argumento ele lê `game_dir`. Traduz todos os shaders do título para o
+cache, só no processador. `--list <arquivo>` anota os que não traduziram; o
+arquivo fica fora do repositório.
+
+**5. Primeira rodada, anotando as pipelines.**
+
+```powershell
+scripts\play.ps1 -Exe <caminho do executável da cópia> -More @{VICTORY_PIPELINE_BOOK='1'}
+```
+
+Rode numa janela normal, não como administrador. Essa primeira rodada é ruim de
+propósito: tela preta por um tempo e 1 a 2 FPS, porque o driver compila cada
+pipeline na hora em que o jogo pede. A pessoa joga alguns minutos, passa pelos
+lugares que quer e fecha. `VICTORY_PIPELINE_BOOK=1` guarda no cache a lista do
+que o título criou.
+
+**6. Compilar as pipelines de antemão** (com o jogo fechado):
+
+```powershell
+target\diag\victory.exe warm --used
+```
+
+`--used` faz só as que as rodadas anteriores desenharam (aqui: 2.169 em 4
+minutos). `--near` acrescenta outros estados dos mesmos shaders. Sem opção ele
+faz todas as que o título já criou (aqui: mais de 88 mil, horas). Pode
+interromper: continua de onde parou. `--again` refaz as já feitas.
+
+**7. Jogar.** O mesmo comando do passo 5; a chave pode ficar. Depois de cada
+sessão em lugar novo, rode o passo 6 de novo: é assim que os engasgos de
+compilação somem. Aqui o prólogo foi de 1,8 para 18 FPS só com os passos 4 a 6.
+
+**Quando refazer:** atualizou o driver de vídeo, refaça o passo 6 com `--again`
+(o cache do driver é perdido). Atualizou o código, refaça o 3; se o tradutor
+mudou, o 4 e o 6 também.
+
+**DLSS** (opcional): o SDK do NVIDIA Streamline não vem aqui; a pessoa baixa da
+NVIDIA e aponta `VICTORY_STREAMLINE_DIR` para a pasta `bin\x64` dele.
+
 ## Chaves `VICTORY_*`
 
 Quase todo comportamento deste fork liga e desliga por variável de ambiente.
