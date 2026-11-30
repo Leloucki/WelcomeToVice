@@ -1,155 +1,143 @@
-# VIctory on an RX 7900 XTX
+# WelcomeToVice
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
+Um fork do [VIctory](https://github.com/Marvisak/VIctory) para rodar um título
+de Xbox Series no Windows, ajustado para **RTX 5070, Ryzen 7 7800X3D e 16 GB de
+RAM**, com foco em **ray tracing ligado**.
 
-## The goal
+![GPU](https://img.shields.io/badge/GPU-RTX%205070-444?style=flat-square)
+![CPU](https://img.shields.io/badge/CPU-Ryzen%207%207800X3D-444?style=flat-square)
+![RAM](https://img.shields.io/badge/RAM-16%20GB-444?style=flat-square)
+![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-444?style=flat-square)
 
-**A stable 30 fps or more without ray tracing, then as high a frame rate and as
-low frame times as the PC allows**, on an AMD RX 7900 XTX first and on PCs with
-32 GB (later 16 GB) of RAM.
+> **Sem arquivos do jogo.** Este repositório não tem nenhum arquivo, código ou
+> asset do jogo. Você precisa da sua própria cópia, tirada do seu próprio
+> console. Não distribuímos nem aprovamos a distribuição não autorizada de
+> material protegido. O projeto não tem vínculo com a desenvolvedora nem com a
+> distribuidora do jogo.
 
-The way there is **porting, not emulating**: patching the title's renderer so it
-behaves the way a PC renderer does, rather than having the layer watch and copy
-the console's shared memory every frame. Shaders are translated ahead of time
-into a versioned store that is kept between builds. Ray tracing stays optional
-and off by default. The picture comes after the frame rate: texture pop-in and
-lighting that is too bright or too dark when walking indoors are next in line.
+## Como funciona
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
+```mermaid
+flowchart LR
+    A["Sua cópia do jogo"] --> B["WelcomeToVice<br/>traduz o código e os shaders"]
+    B --> C["Direct3D 12<br/>ray tracing da placa"]
+    C --> D["DLSS"]
+    D --> E["Tela"]
+```
 
-## Where it stands (2026-11-26)
+## Desempenho
 
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, ray tracing off.
+A mesma cena, parado, perfil Series S com DLSS (30/11/2026):
 
-| | |
-|---|---|
-| City street, Series S profile, renderer patches 1, 2, 5, 6 and 7 on | about 45 ms a frame (about 22 fps, 44.9 ms in run merge-5) |
-| Same, patches 1, 2, 5 and 6 | 45.6 ms, p95 47 ms |
-| Same, patches 1, 2 and 5 | 47.3 ms (about 21 fps), p95 49 ms |
-| Series X profile, patches 1+2 | about 53 ms (about 19 fps) |
-| Same scene before the patches | 57-75 ms (13-17 fps) |
-| Shaders the title uses that translate | all of them (25,790 of 25,985; the rest are unused geometry shaders) |
-| Memory | about 30 GB of private memory, 10.5 GB of VRAM: **64 GB of RAM recommended** for now |
+```mermaid
+xychart-beta
+    title "Quadros por segundo"
+    x-axis ["RT emulado (antes)", "RT pela placa", "Sem RT", "Meta"]
+    y-axis "FPS" 0 --> 60
+    bar [24, 29, 31, 60]
+```
 
-It started at 280 ms a frame in the same scenes three days earlier. What sets
-the frame now is the one thread that submits the title's work to the card
-(about 40 ms); the card itself needs about 36 ms and now waits about 7 ms a frame with nothing queued.
+| | Tempo de quadro | FPS |
+|---|---|---|
+| Sem ray tracing | 31,8 ms | cerca de 31 |
+| Ray tracing pelos núcleos de RT da placa | 34,1 ms | cerca de 29 |
+| Ray tracing emulado (como era antes) | cerca de 42 ms | cerca de 24 |
 
-### Renderer patches (off by default while they are tested)
+A meta é 60 FPS e ainda não chegamos lá. A geração de quadros do DLSS, que fica
+desligada por padrão, é hoje o único jeito de ver perto disso na tela.
 
-| Switch | What it does |
-|---|---|
-| `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills |
-| `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
-| `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes (~22,000 fills a frame to none; -4.7 ms) |
-| `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
-| `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |
+## O que este fork tem
 
-### Other switches
+- **DLSS** no lugar do upscaler do jogo, com geração de quadros opcional.
+- **Ray tracing pelos núcleos de RT da placa**, mais rápido que o emulado.
+- **Luz ambiente** para quando o ray tracing está desligado.
+- **Menu F1** dentro do jogo: DLSS, ray tracing, distância de detalhe, texturas
+  e teleporte.
+- **Ajustes de memória** para 16 GB de RAM e 12 GB de VRAM.
 
-| Switch | What it does |
-|---|---|
-| `--console series-s` | The Series S profile: 1080p output, about 5 ms faster, a softer picture |
-| `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile; about 16 ms less card time) |
-| `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
-| `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
-| `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
+## O que ainda falta
 
-What is known to be wrong:
+- Com ray tracing: reflexos com falhas (no prólogo eles atravessam paredes),
+  chão com aspecto "oleoso" e sombras granuladas.
+- Com ray tracing a VRAM fica no limite e às vezes faltam texturas.
+- Com 16 GB de RAM a cidade engasga ao andar.
 
-- Trees, signs and far objects flicker in the distance in some places.
-- Lighting is too bright or too dark after walking indoors, until the title has
-  run for a while; rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run of a new build stutters while the driver makes pipelines
-  (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
+## Como rodar
 
-## How to run it
-
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
+Windows 10/11, placa Direct3D 12 com shader model 6.6, Rust, as ferramentas de
+compilação MSVC e a sua própria cópia do jogo.
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
+git clone https://github.com/oliedevofc/WelcomeToVice
+cd WelcomeToVice
+copy victory.example.toml victory.toml      # depois ajuste os caminhos
 cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
+scripts\play.ps1 -Exe <caminho do executável da sua cópia>
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+Para o DLSS é preciso o SDK do NVIDIA Streamline, que não vem aqui: aponte
+`VICTORY_STREAMLINE_DIR` para a pasta `bin\x64` dele.
 
-On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
-high-performance adapter with Shader Model 6.6. The runtime logs its adapter
-name, PCI vendor and device IDs, and dedicated VRAM. Set
-`VICTORY_D3D12_ADAPTER` to a zero-based DXGI index or part of the adapter's
-name to select it explicitly. With the launcher, pass
-`-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
+Os detalhes técnicos ficam em [docs/](docs/): comandos e chaves em
+[README-fxceless.md](docs/README-fxceless.md), medições em
+[findings.md](docs/findings.md) e o ray tracing em
+[fork-ray-tracing.md](docs/fork-ray-tracing.md).
 
-Before the first run, ahead of time (both can be stopped and go on later):
+## Créditos
 
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
+Este projeto é trabalho de outras pessoas com o nosso por cima. O histórico da
+base está mantido, e quando uma ideia de outro fork virou código aqui, o
+comentário no código cita o repositório e o commit de origem.
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
+**Base**
 
-## What is different here
+| Projeto | Papel |
+|---|---|
+| [Marvisak/VIctory](https://github.com/Marvisak/VIctory) | O projeto original |
+| [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX) | O fork de onde este partiu |
+| [fxceless/victory-fork](https://github.com/fxceless/victory-fork) | O fork de onde a base partiu |
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+**Forks consultados e estudados**
 
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+| Fork | O que aprendemos com ele |
+|---|---|
+| [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | Memória em 16 GB e a thread de envio |
+| [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) (Leonida) | Luz ambiente e ajustes de CPU |
+| [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) | Memória da placa, áudio e consertos de textura |
+| [DexNom/VIctory](https://github.com/DexNom/VIctory) | Ray tracing e a ideia de trocar o upscaler, que aqui virou o DLSS |
+| [KyleS98/VIctory-Neo](https://github.com/KyleS98/VIctory-Neo) | Medidas da luz ambiente |
+| [TaynanGT/Vice-Tay](https://github.com/TaynanGT/Vice-Tay) e [Fayberr/Victory-United](https://github.com/Fayberr/Victory-United) | Profundidade e threads ajudantes |
+| [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) | Medidas na mesma CPU que a nossa |
+| [borntofrag34/VIctory-7900XTX](https://github.com/borntofrag34/VIctory-7900XTX) | Diário de centenas de rodadas na mesma base |
 
-## Credits
+Também lidos, pelas medidas em outros PCs:
+[VIctory-lap](https://github.com/ReZOnGithub/VIctory-lap),
+[VIctory-Fast](https://github.com/maren-halv/VIctory-Fast),
+[victory-but-faster](https://github.com/theinkbit/victory-but-faster),
+[VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE),
+[VIctory-Lite](https://github.com/didgori-1121/VIctory-Lite) e
+[RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN).
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
+<details>
+<summary>Créditos herdados da base</summary>
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD):
+  a ideia da luz ambiente, os trabalhadores de pipeline e o trabalho de
+  romainhedouin.
+- [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY).
+- [myokex/victory-amd](https://github.com/myokex/victory-amd): a guarda sobre
+  todas as vistas de uma página (com Spexivus, joroyt e tightfall) e as leituras
+  de Joshua Odom na memória do título.
+- Geckomacabre e cxy0072019-sketch: a leitura de volta das texturas.
+- [XCL](https://github.com/ivall/xcl) (GPL-2.0-only): lido para ver como o mesmo
+  título se comporta em outra camada; não há código dele aqui.
 
-## License
+</details>
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+Feito com [Claude Code](https://claude.com/claude-code). O DLSS e o Streamline
+são da NVIDIA e o SDK não está neste repositório.
+
+## Licença
+
+GPL-3.0-or-later, como o VIctory. Veja [LICENSE](LICENSE); o único arquivo que
+não é coberto está indicado em [docs/asset-policy.md](docs/asset-policy.md).
