@@ -17,6 +17,36 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{pc, settings};
 
+/// NVIDIA's SDK, from NVIDIA's own release: the one version `streamline.rs` knows the structures of.
+const SDK_FROM: &str = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
+const SDK_SIZE: u64 = 276_016_170;
+const SDK_SHA256: &str = "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b";
+/// What is taken out of it: the libraries a player needs, with their licences.
+const SDK_FILES: [&str; 20] = [
+    "license.txt",
+    "bin/x64/nis.license.txt",
+    "bin/x64/nvngx_dlss.license.txt",
+    "bin/x64/reflex.license.txt",
+    "bin/x64/NvLowLatencyVk.dll",
+    "bin/x64/nvngx_deepdvc.dll",
+    "bin/x64/nvngx_dlss.dll",
+    "bin/x64/nvngx_dlssd.dll",
+    "bin/x64/nvngx_dlssg.dll",
+    "bin/x64/sl.common.dll",
+    "bin/x64/sl.deepdvc.dll",
+    "bin/x64/sl.directsr.dll",
+    "bin/x64/sl.dlss.dll",
+    "bin/x64/sl.dlss_d.dll",
+    "bin/x64/sl.dlss_g.dll",
+    "bin/x64/sl.interposer.dll",
+    "bin/x64/sl.nis.dll",
+    "bin/x64/sl.nvperf.dll",
+    "bin/x64/sl.pcl.dll",
+    "bin/x64/sl.reflex.dll",
+];
+/// What Windows ought to have to give, RAM and paging file, in GB.
+pub const COMMIT: f64 = 56.0;
+
 /// Posted to the window when there is something new to draw.
 pub const WM_NEWS: u32 = WM_APP + 1;
 const LINES: usize = 4000;
@@ -41,6 +71,8 @@ pub struct Shared {
     pub busy: AtomicBool,
     pub stopped: AtomicBool,
     job: AtomicIsize,
+    /// Whether Rust and the MSVC tools are there (none: not looked yet).
+    pub tools: Mutex<Option<(bool, bool)>>,
     pub window: AtomicIsize,
 }
 
@@ -74,6 +106,12 @@ impl Shared {
             unsafe { TerminateJobObject(job as HANDLE, 1) };
         }
     }
+    /// Looks what is installed (asking for the MSVC tools starts a program, so not while painting).
+    pub fn look(&self) {
+        let found = (pc::which("cargo").is_some(), pc::msvc());
+        *lock(&self.tools) = Some(found);
+        self.news();
+    }
     /// A yes or no of the player's, from any thread.
     pub fn ask(&self, text: &str) -> bool {
         // SAFETY: both texts end in zero.
@@ -100,6 +138,10 @@ pub struct Ctx {
     pub exe: PathBuf,
     pub console: String,
     pub changes: PathBuf,
+    /// The settings, the player's changes and where Streamline is, which `all` is made of.
+    pub base: Vec<settings::Setting>,
+    pub over: BTreeMap<String, String>,
+    pub sdk: Option<PathBuf>,
     pub all: BTreeMap<String, String>,
     pub shaders_done: Vec<String>,
     pub warmed: String,
@@ -108,6 +150,9 @@ pub struct Ctx {
 impl Ctx {
     pub fn victory(&self) -> PathBuf {
         self.root.join(r"target\diag\victory.exe")
+    }
+    pub fn settle(&mut self) {
+        self.all = settings::effective(&self.base, &self.over, self.card.nvidia, self.sdk.as_deref());
     }
     fn early(&self) -> PathBuf {
         self.cache.join(r"pipelines\early-pipelines.txt")
@@ -167,9 +212,17 @@ pub fn find_exes(game: &Path) -> Vec<PathBuf> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    Rust,
+    Msvc,
+    Dlss,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Step {
     All,
     Check,
+    Install(Part),
     Build,
     Shaders,
     /// `--used`, `--near`, or every one.
@@ -182,6 +235,9 @@ impl Step {
         match self {
             Step::All => "Preparar tudo",
             Step::Check => "Verificar o PC",
+            Step::Install(Part::Rust) => "Instalar o Rust",
+            Step::Install(Part::Msvc) => "Instalar as ferramentas MSVC",
+            Step::Install(Part::Dlss) => "Instalar o DLSS",
             Step::Build => "Compilar o programa",
             Step::Shaders => "Preparar os shaders",
             Step::Pipelines(_) => "Preparar as pipelines",
@@ -193,6 +249,7 @@ impl Step {
 /// What a finished step leaves to be remembered.
 #[derive(Default)]
 pub struct Done {
+    pub sdk: Option<PathBuf>,
     pub shaders: Option<String>,
     pub warmed: Option<String>,
 }
@@ -221,6 +278,9 @@ impl Worker {
         match step {
             Step::All => self.all(),
             Step::Check => self.check(),
+            Step::Install(Part::Rust) => self.rust(),
+            Step::Install(Part::Msvc) => self.msvc(),
+            Step::Install(Part::Dlss) => self.dlss(),
             Step::Build => self.build(),
             Step::Shaders => self.shaders(),
             Step::Pipelines(mode) => self.pipelines(mode),
@@ -229,7 +289,14 @@ impl Worker {
     }
 
     fn all(&mut self) -> bool {
-        if !self.step(Step::Check) || !self.ready() || !self.step(Step::Build) {
+        if !self.step(Step::Check) || !self.ready() {
+            return false;
+        }
+        // (Asked the first time only; afterwards it is there or was not wanted.)
+        if self.ctx.card.nvidia && self.ctx.sdk.is_none() && !self.ctx.victory().is_file() {
+            self.step(Step::Install(Part::Dlss));
+        }
+        if !self.step(Step::Build) {
             return false;
         }
         if self.ctx.shaders_ready() {
@@ -249,40 +316,20 @@ impl Worker {
     }
 
     fn check(&mut self) -> bool {
-        let mut fine = true;
         let card = self.ctx.card.clone();
         self.say(Kind::Plain, format!("Placa: {} (driver {})", card.name, card.driver));
-        if pc::which("cargo").is_some() {
-            self.say(Kind::Good, "Rust instalado.");
-        } else {
-            self.say(Kind::Bad, "O Rust não está instalado.");
-            if self.install("Instalar o Rust agora, pelo winget?", &["install", "--id", "Rustlang.Rustup", "-e"])
-                && pc::which("cargo").is_some()
-            {
-                self.say(Kind::Good, "Rust instalado.");
-            } else {
-                fine = self.bad("Instale o Rust por https://rustup.rs e abra o launcher de novo.");
-            }
-        }
-        if pc::msvc() {
-            self.say(Kind::Good, "Ferramentas de compilação MSVC instaladas.");
-        } else {
-            self.say(Kind::Bad, "As ferramentas de compilação MSVC não estão instaladas.");
-            let parts = "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended";
-            if self.install(
-                "Instalar o Visual Studio Build Tools (C++) agora, pelo winget? São alguns GB.",
-                &["install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e", "--override", parts],
-            ) && pc::msvc()
-            {
-                self.say(Kind::Good, "Ferramentas MSVC instaladas.");
-            } else {
-                fine = self.bad("Instale o Build Tools com \"Desenvolvimento para desktop com C++\".");
+        let rust = self.rust();
+        let fine = self.msvc() && rust;
+        if card.nvidia {
+            match &self.ctx.sdk {
+                Some(dir) => self.say(Kind::Good, format!("DLSS instalado em {}.", dir.display())),
+                None => self.say(Kind::Plain, "DLSS não instalado (opcional; página Instalar)."),
             }
         }
         let (ram, commit) = pc::memory();
         self.say(Kind::Plain, format!("Memória: {ram:.0} GB de RAM, {commit:.0} GB com o arquivo de paginação."));
-        if commit < 56.0 {
-            self.say(Kind::Warn, "Aumente o arquivo de paginação do Windows: o jogo chega a reservar 40 GB.");
+        if commit < COMMIT {
+            self.say(Kind::Warn, "Aumente o arquivo de paginação do Windows (página Instalar): o jogo chega a reservar 40 GB.");
         }
         for (what, dir) in [("cache", &self.ctx.cache), ("saves", &self.ctx.data)] {
             if let Some(free) = pc::free_gb(dir).filter(|f| *f < 30.0) {
@@ -296,9 +343,113 @@ impl Worker {
         fine
     }
 
+    fn rust(&self) -> bool {
+        if pc::which("cargo").is_none() {
+            self.say(Kind::Bad, "O Rust não está instalado.");
+            let asked = "Instalar o Rust agora, pelo winget?";
+            if !self.install(asked, &["install", "--id", "Rustlang.Rustup", "-e"]) || pc::which("cargo").is_none() {
+                return self.bad("Instale o Rust por https://rustup.rs e abra o launcher de novo.");
+            }
+        }
+        self.say(Kind::Good, "Rust instalado.");
+        true
+    }
+
+    fn msvc(&self) -> bool {
+        if !pc::msvc() {
+            self.say(Kind::Bad, "As ferramentas de compilação MSVC não estão instaladas.");
+            let asked = "Instalar o Visual Studio Build Tools (C++) agora, pelo winget? São alguns GB.";
+            let parts = "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended";
+            let args = ["install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e", "--override", parts];
+            if !self.install(asked, &args) || !pc::msvc() {
+                return self.bad("Instale o Build Tools com \"Desenvolvimento para desktop com C++\".");
+            }
+        }
+        self.say(Kind::Good, "Ferramentas de compilação MSVC instaladas.");
+        true
+    }
+
+    /// NVIDIA's Streamline SDK, from NVIDIA to the player's own folder, once the player said yes.
+    fn dlss(&mut self) -> bool {
+        if !self.ctx.card.nvidia {
+            return self.bad("O DLSS é só para placas NVIDIA RTX.");
+        }
+        let dir = self.ctx.state_dir.join("streamline-2.14.16");
+        if !whole(&dir) {
+            if !self.shared.ask(&format!(
+                "Instalar o DLSS (NVIDIA Streamline 2.14.16)?\n\nSão {} MB, baixados do GitHub da própria NVIDIA:\n\
+                 github.com/NVIDIA-RTX/Streamline\n\nFicam em {}\n\nO DLSS é da NVIDIA e tem licença própria, que vem \
+                 junto com ele: ao instalar, você concorda com ela.",
+                SDK_SIZE >> 20,
+                dir.display()
+            )) {
+                self.say(Kind::Dim, "DLSS não instalado. Dá para instalar depois, na página Instalar.");
+                return false;
+            }
+            match self.fetch_sdk(&dir) {
+                Ok(()) => {}
+                Err(_) if self.shared.stopped.load(SeqCst) => {
+                    return self.bad("Parado. Se o download começou, da próxima vez continua de onde parou.");
+                }
+                Err(why) => return self.bad(format!("{why} Nada foi instalado.")),
+            }
+        }
+        let x64 = dir.join(r"bin\x64");
+        self.ctx.sdk = Some(x64.clone());
+        self.ctx.settle();
+        self.done.sdk = Some(x64);
+        self.say(Kind::Good, "DLSS instalado. Liga e desliga em Jogar, e vale na próxima vez que abrir o jogo.");
+        true
+    }
+
+    /// The SDK into `dir`: its archive, checked, then what is needed of it.
+    fn fetch_sdk(&self, dir: &Path) -> Result<(), String> {
+        let state = &self.ctx.state_dir;
+        let failed = |what: &Path, e: std::io::Error| format!("Não consegui gravar {}: {e}.", what.display());
+        std::fs::create_dir_all(state).map_err(|e| failed(state, e))?;
+        if pc::free_gb(state).is_some_and(|f| f < 1.0) {
+            return Err("Falta 1 GB livre no disco.".into());
+        }
+        let zip = state.join("streamline-sdk-v2.14.16.zip");
+        if pc::file_size(&zip) != SDK_SIZE {
+            // (What came before a stop is kept, and the rest asked for.)
+            let part = zip.with_extension("zip.parte");
+            if pc::file_size(&part) != SDK_SIZE {
+                let (to, from) = (part.display().to_string(), sdk_from());
+                let only = if cfg!(debug_assertions) { "=http,https" } else { "=https" };
+                let args = ["-fL", "--proto", only, "-sS", "--retry", "3", "-C", "-", "-o", &to, &from];
+                if !self.run_seen(&pc::system("curl.exe"), &args, &BTreeMap::new(), Some((&part, SDK_SIZE))) {
+                    return Err("Não baixou. Tente de novo: continua de onde parou.".into());
+                }
+            }
+            std::fs::rename(&part, &zip).map_err(|e| failed(&zip, e))?;
+        }
+        self.say(Kind::Plain, "Conferindo o arquivo...");
+        if pc::sha256(&zip).ok().as_deref() != Some(SDK_SHA256) {
+            let _ = std::fs::remove_file(&zip);
+            return Err("O arquivo não é o da NVIDIA ou veio quebrado, e foi apagado. Tente de novo.".into());
+        }
+        self.say(Kind::Good, "É o arquivo da NVIDIA, inteiro (SHA-256 confere).");
+        let new = dir.with_extension("novo");
+        let _ = std::fs::remove_dir_all(&new);
+        std::fs::create_dir_all(&new).map_err(|e| failed(&new, e))?;
+        let (from, to) = (zip.display().to_string(), new.display().to_string());
+        let mut args = vec!["-xf", from.as_str(), "-C", to.as_str()];
+        args.extend(SDK_FILES);
+        if !self.run(&pc::system("tar.exe"), &args, &BTreeMap::new()) || !whole(&new) {
+            return Err("Não extraiu tudo.".into());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::rename(&new, dir).map_err(|e| failed(dir, e))?;
+        let _ = std::fs::remove_file(&zip);
+        Ok(())
+    }
+
     /// winget in a window of its own, once the player said yes.
     fn install(&self, question: &str, args: &[&str]) -> bool {
-        let Some(winget) = pc::which("winget") else { return false };
+        let Some(winget) = pc::which("winget") else {
+            return self.bad("O winget não está neste Windows (é o \"Instalador de Aplicativo\" da Microsoft Store).");
+        };
         if !self.shared.ask(question) {
             return false;
         }
@@ -440,6 +591,11 @@ impl Worker {
 
     /// Runs a tool to its end, its lines into the log; whether it ended well.
     fn run(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>) -> bool {
+        self.run_seen(program, args, all, None)
+    }
+
+    /// [`Self::run`], how far it is being the size of a file it writes.
+    fn run_seen(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>, file: Option<(&Path, u64)>) -> bool {
         let shown = program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.say(Kind::Dim, format!("> {shown} {}", args.join(" ")));
         let began = Instant::now();
@@ -468,13 +624,22 @@ impl Worker {
             self.shared.stop();
         }
         let (out, err) = (child.stdout.take(), child.stderr.take());
+        let over = AtomicBool::new(false);
         std::thread::scope(|s| {
-            if let Some(out) = out {
-                s.spawn(|| self.lines(out));
+            if let Some((file, whole)) = file {
+                let over = &over;
+                s.spawn(move || {
+                    while !over.load(SeqCst) {
+                        *lock(&self.shared.progress) = Some((pc::file_size(file), whole));
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                });
             }
-            if let Some(err) = err {
-                s.spawn(|| self.lines(err));
+            let readers = [out.map(|o| s.spawn(|| self.lines(o))), err.map(|e| s.spawn(|| self.lines(e)))];
+            for r in readers.into_iter().flatten() {
+                let _ = r.join();
             }
+            over.store(true, SeqCst);
         });
         let status = child.wait();
         self.shared.job.store(0, SeqCst);
@@ -504,6 +669,17 @@ impl Worker {
             bytes.clear();
         }
     }
+}
+
+/// Where the SDK is asked for (a build for tests may be told another place; what comes is checked all the same).
+fn sdk_from() -> String {
+    let other = if cfg!(debug_assertions) { std::env::var("WTV_TESTE_SDK").ok() } else { None };
+    other.unwrap_or_else(|| SDK_FROM.to_owned())
+}
+
+/// Whether all of the SDK that is needed is in `dir`.
+fn whole(dir: &Path) -> bool {
+    SDK_FILES.iter().all(|f| pc::file_size(&dir.join(f.replace('/', "\\"))) > 0)
 }
 
 /// `2000 of 3219, 61 s` is how far `victory warm` is; `...; 3219 to make, 10 processes` how far it has to go.

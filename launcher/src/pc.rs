@@ -1,12 +1,14 @@
 //! What this PC is and has: the card, memory, tools, running programs.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Registry::*;
@@ -76,7 +78,8 @@ pub fn memory() -> (f64, f64) {
     // SAFETY: `m` is a MEMORYSTATUSEX of that length.
     unsafe { GlobalMemoryStatusEx(&mut m) };
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-    (gb(m.ullTotalPhys), gb(m.ullTotalPageFile))
+    // (Some of the RAM is the hardware's own: 16 GB are there as 15 and a bit.)
+    (gb(m.ullTotalPhys).ceil(), gb(m.ullTotalPageFile))
 }
 
 /// GB free where `path` is (or will be).
@@ -145,6 +148,45 @@ pub fn msvc() -> bool {
         .is_ok_and(|o| o.stdout.iter().any(|b| !b.is_ascii_whitespace()))
 }
 
+/// A program of Windows itself (curl and tar come with it), never one of the same name elsewhere.
+pub fn system(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32").join(name)
+}
+
+pub fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// A file's SHA-256, in hex.
+pub fn sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut part = vec![0u8; 1 << 20];
+    let mut sum = [0u8; 32];
+    let bad = || std::io::Error::other("BCrypt");
+    // SAFETY: the hash object is made, fed from `part` and destroyed here; `sum` is as long as a SHA-256.
+    unsafe {
+        let mut hash: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
+        if BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0) != 0 {
+            return Err(bad());
+        }
+        let got = loop {
+            match file.read(&mut part) {
+                Ok(0) => break Ok(()),
+                Ok(n) if BCryptHashData(hash, part.as_ptr(), n as u32, 0) == 0 => {}
+                Ok(_) => break Err(bad()),
+                Err(e) => break Err(e),
+            }
+        };
+        let ended = BCryptFinishHash(hash, sum.as_mut_ptr(), 32, 0);
+        BCryptDestroyHash(hash);
+        got?;
+        if ended != 0 {
+            return Err(bad());
+        }
+    }
+    Ok(sum.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// `20261130_2345`.
 pub fn stamp() -> String {
     // SAFETY: a plain structure the call fills.
@@ -154,4 +196,16 @@ pub fn stamp() -> String {
         t
     };
     format!("{:04}{:02}{:02}_{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_sha256_is_the_known_one() {
+        let file = std::env::temp_dir().join(format!("wtv-sha-{}", std::process::id()));
+        std::fs::write(&file, "abc").unwrap();
+        let got = super::sha256(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(got, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
 }

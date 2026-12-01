@@ -7,14 +7,14 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::settings::{Setting, plain_title};
-use crate::steps::{Kind, Step, lock, took};
+use crate::steps::{COMMIT, Kind, Part, Step, lock, took};
 use crate::{Act, App, Place, pc};
 
-pub const PAGES: usize = 5;
-pub const SETTINGS: usize = 2;
-pub const FOLDERS: usize = 3;
-pub const LOG: usize = 4;
-const NAMES: [&str; PAGES] = ["Jogar", "Preparar", "Ajustes", "Pastas", "Registro"];
+pub const PAGES: usize = 6;
+pub const SETTINGS: usize = 3;
+pub const FOLDERS: usize = 4;
+pub const LOG: usize = 5;
+const NAMES: [&str; PAGES] = ["Jogar", "Instalar", "Preparar", "Ajustes", "Pastas", "Registro"];
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | g << 8 | b << 16
@@ -410,7 +410,8 @@ fn all(a: &App, p: &mut Pen) {
     p.text(Box2 { x, y: 26.0, w: area.w, h: 48.0 }, &NAMES[a.page].to_uppercase(), p.fonts.title, TEXT);
     match a.page {
         0 => play(a, p, area),
-        1 => prepare(a, p, area),
+        1 => install(a, p, area),
+        2 => prepare(a, p, area),
         SETTINGS => settings(a, p, area),
         FOLDERS => folders(a, p, area),
         _ => log(a, p, area),
@@ -443,7 +444,7 @@ fn play(a: &App, p: &mut Pen, b: Box2) {
         y += 30.0;
     }
     let dlss = a.ctx.all.get("VICTORY_DLSS").is_some_and(|v| v == "1");
-    p.fact(b.x, y, left, "DLSS", if dlss { "ligado" } else if a.kept.streamline.is_empty() { "sem o SDK do Streamline" } else { "desligado" }, TEXT);
+    p.fact(b.x, y, left, "DLSS", if dlss { "ligado" } else if a.ctx.sdk.is_none() { "não instalado" } else { "desligado" }, TEXT);
     p.fact(b.x, y + 30.0, left, "Placa", &a.card.name, TEXT);
     p.fact(b.x, y + 60.0, left, "Driver", &a.card.driver, TEXT);
 
@@ -513,7 +514,7 @@ fn prepare(a: &App, p: &mut Pen, b: Box2) {
     let ok = |done: bool| if done { ("pronto", GOOD) } else { ("a fazer", WARN) };
     let steps: [Offer; 7] = [
         ("Tudo, na ordem", "Verifica, compila, traduz os shaders que faltam e prepara as pipelines.", Step::All, ("", DIM), true),
-        ("Verificar o PC", "Rust, ferramentas MSVC, memória e disco. Oferece instalar o que falta.", Step::Check, ("", DIM), true),
+        ("Verificar o PC", "Rust, ferramentas MSVC, DLSS, memória e disco. Oferece o que falta.", Step::Check, ("", DIM), true),
         ("Compilar o programa", "Alguns minutos na primeira vez; depois só o que mudou.", Step::Build, ok(r.built), true),
         ("Preparar os shaders", "Uns 10 minutos. De novo quando o tradutor ou certos ajustes mudam.", Step::Shaders, ok(r.shaders), r.built),
         (
@@ -535,6 +536,78 @@ fn prepare(a: &App, p: &mut Pen, b: Box2) {
         p.button(Box2 { x: b.x + b.w - 130.0, y: y + 11.0, w: 130.0, h: 38.0 }, "Fazer", Act::Run(step), false, free && able);
         y += 66.0;
     }
+}
+
+/// A thing that can be installed: its name, what it is, how it stands, what its button says and does, whether now.
+type Thing = (&'static str, String, (&'static str, COLORREF), &'static str, Act, bool);
+
+fn install(a: &App, p: &mut Pen, b: Box2) {
+    let free = !a.shared.busy.load(SeqCst);
+    let tools = *lock(&a.shared.tools);
+    let word = |there: Option<bool>| match there {
+        Some(true) => ("instalado", GOOD),
+        Some(false) => ("falta", WARN),
+        None => ("", DIM),
+    };
+    let (rust, msvc) = (tools.map(|t| t.0), tools.map(|t| t.1));
+    let (ram, commit) = pc::memory();
+    let dlss = match (a.card.nvidia, a.ctx.sdk.is_some()) {
+        (false, _) => ("só para placas NVIDIA", DIM),
+        (_, true) => ("instalado", GOOD),
+        _ => ("não instalado", WARN),
+    };
+    let site = if a.card.nvidia { "https://www.nvidia.com/drivers" } else { "https://www.amd.com/support" };
+    let part = |part: Part| Act::Run(Step::Install(part));
+    let things: [Thing; 5] = [
+        ("Rust", "Compila o programa. Pelo winget.".into(), word(rust), "Instalar", part(Part::Rust), free && rust == Some(false)),
+        (
+            "Ferramentas MSVC",
+            "O compilador C++ da Microsoft, alguns GB. Pelo winget.".into(),
+            word(msvc),
+            "Instalar",
+            part(Part::Msvc),
+            free && msvc == Some(false),
+        ),
+        (
+            "DLSS",
+            "NVIDIA Streamline 2.14.16, 263 MB, do GitHub da própria NVIDIA.".into(),
+            dlss,
+            "Instalar",
+            part(Part::Dlss),
+            free && a.card.nvidia && a.ctx.sdk.is_none(),
+        ),
+        (
+            "Driver da placa",
+            format!("{}, driver {}. Depois de trocar, prepare as pipelines.", a.card.name, a.card.driver),
+            ("", DIM),
+            "Abrir o site",
+            Act::Open(site),
+            true,
+        ),
+        (
+            "Arquivo de paginação",
+            format!("{ram:.0} GB de RAM, {commit:.0} GB com ele; o bom é {COMMIT:.0} ou mais. Avançado > Memória virtual."),
+            if commit < COMMIT { ("pequeno", WARN) } else { ("bom", GOOD) },
+            "Abrir",
+            Act::Open("SystemPropertiesPerformance.exe"),
+            true,
+        ),
+    ];
+    let mut y = b.y;
+    for (name, help, (word, color), button, act, able) in things {
+        p.fill(Box2 { x: b.x, y: y + 62.0, w: b.w, h: 1.0 }, PANEL);
+        p.text(Box2 { x: b.x, y: y + 4.0, w: b.w - 350.0, h: 28.0 }, &name.to_uppercase(), p.fonts.head, TEXT);
+        p.text(Box2 { x: b.x, y: y + 32.0, w: b.w - 160.0, h: 22.0 }, &help, p.fonts.small, DIM);
+        p.right(Box2 { x: b.x + b.w - 350.0, y: y + 4.0, w: 190.0, h: 28.0 }, word, p.fonts.small, color);
+        p.button(Box2 { x: b.x + b.w - 140.0, y: y + 11.0, w: 140.0, h: 38.0 }, button, act, false, able);
+        y += 66.0;
+    }
+    p.wrap(
+        Box2 { x: b.x, y: y + 14.0, w: b.w, h: 44.0 },
+        "Nada é instalado sem você confirmar. Nada do jogo é baixado: a cópia é a sua.",
+        p.fonts.small,
+        FAINT,
+    );
 }
 
 fn settings(a: &App, p: &mut Pen, b: Box2) {
@@ -613,7 +686,7 @@ fn folders(a: &App, p: &mut Pen, b: Box2) {
         ("Jogo", "A SUA cópia, tirada do seu console.", Place::Game, false),
         ("Cache", "Shaders e pipelines. Disco rápido, 30 GB ou mais.", Place::Cache, false),
         ("Saves", "Saves, configurações do jogo e crashes.log.", Place::Data, false),
-        ("Streamline", "Opcional, para o DLSS: a pasta bin\\x64 do SDK da NVIDIA.", Place::Streamline, !a.kept.streamline.is_empty()),
+        ("Streamline", "Para o DLSS: a pasta bin\\x64 do SDK. A página Instalar preenche.", Place::Streamline, !a.kept.streamline.is_empty()),
         ("Ajustes", "O arquivo de ajustes: o do projeto, ou um config.cmd seu.", Place::Base, !a.kept.base.is_empty()),
         ("Mudanças", "O que você muda aqui e o que o menu F1 do jogo salva.", Place::Changes, !a.kept.changes.is_empty()),
     ];
@@ -696,7 +769,12 @@ fn bar(a: &App, p: &mut Pen, w: f32, h: f32) {
         b.w -= line.w + 16.0;
     }
     let last = lock(&a.shared.log).iter().rev().find(|l| !l.1.is_empty()).map(|l| l.1.clone()).unwrap_or_default();
-    p.text(b, last.trim(), p.fonts.small, DIM);
+    // (So many are bytes of a download, not pipelines.)
+    let text = match progress {
+        Some((done, all)) if all > 1 << 24 => format!("{} de {} MB", done >> 20, all >> 20),
+        _ => last,
+    };
+    p.text(b, text.trim(), p.fonts.small, DIM);
     if stoppable {
         p.button(Box2 { x: w - 134.0, y: y + 9.0, w: 110.0, h: 36.0 }, "Parar", Act::Stop, false, true);
     }

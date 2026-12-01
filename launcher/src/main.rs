@@ -1,5 +1,6 @@
 //! WelcomeToVice's launcher: one window that builds VIctory, translates the shaders, makes the pipelines, changes the
-//! settings and plays. It downloads nothing of the title: the player points at their own copy.
+//! settings and plays. It downloads nothing of the title: the player points at their own copy. What it can install
+//! (Rust, the compiler, NVIDIA's SDK) comes from whoever makes it, once the player said yes.
 //!
 //! `--raiz <folder>` names the project's folder; else it is the one the program lies in.
 #![windows_subsystem = "windows"]
@@ -28,7 +29,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use settings::Setting;
-use steps::{Ctx, Done, Kind, Shared, Step, WM_NEWS, Worker, lock};
+use steps::{Ctx, Done, Kind, Part, Shared, Step, WM_NEWS, Worker, lock};
 
 /// Posted when the edit field lost the focus.
 const WM_EDITED: u32 = WM_APP + 2;
@@ -61,6 +62,8 @@ pub enum Act {
     Add,
     ResetAll,
     Logs,
+    /// A page, or a program of Windows.
+    Open(&'static str),
 }
 
 /// What the launcher remembers (`launcher.ini`).
@@ -201,7 +204,7 @@ impl App {
 
     /// Reads everything again: the files may have been changed by the title's own menu or by hand.
     pub fn refresh(&mut self) {
-        let before = (self.ready, self.over.clone(), self.base.len());
+        let before = (self.ready, self.over.clone(), self.base.len(), self.ctx.sdk.clone());
         self.base = settings::parse(&settings::read(&self.base_file()));
         self.over = settings::changes(&settings::read(&self.changes_file()));
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("victory");
@@ -223,10 +226,14 @@ impl App {
             exe,
             console: self.kept.console.clone(),
             changes: self.changes_file(),
-            all: settings::effective(&self.base, &self.over, self.card.nvidia, sdk.as_deref()),
+            base: self.base.clone(),
+            over: self.over.clone(),
+            sdk,
+            all: BTreeMap::new(),
             shaders_done: self.kept.shaders.clone(),
             warmed: self.kept.warmed.clone(),
         };
+        self.ctx.settle();
         self.ready = Ready {
             project: self.root.join(".victory-root").is_file(),
             configured: self.ctx.configured(),
@@ -235,7 +242,7 @@ impl App {
             known: self.ctx.known(),
             warm: self.ctx.warm_ready(),
         };
-        if before != (self.ready, self.over.clone(), self.base.len()) {
+        if before != (self.ready, self.over.clone(), self.base.len(), self.ctx.sdk.clone()) {
             self.redraw();
         }
     }
@@ -446,7 +453,7 @@ fn pick_exe() {
 
 fn start(step: Step) {
     let Some(shared) = app(|a| a.shared.clone()) else { return };
-    if app(|a| a.ready.project) != Some(true) {
+    if app(|a| a.ready.project) != Some(true) && !matches!(step, Step::Install(_)) {
         return tell("Não achei a pasta do projeto. Escolha em Pastas.");
     }
     if shared.busy.swap(true, SeqCst) {
@@ -471,11 +478,21 @@ fn start(step: Step) {
     std::thread::spawn(move || {
         let mut w = Worker { ctx, shared: shared.clone(), done: Done::default() };
         w.step(step);
+        if matches!(step, Step::All | Step::Check | Step::Install(Part::Rust | Part::Msvc)) {
+            shared.look();
+        }
         *lock(&DONE) = Some(w.done);
         *lock(&shared.task) = None;
         shared.busy.store(false, SeqCst);
         shared.say(Kind::Dim, "");
     });
+}
+
+/// As if double-clicked.
+fn open(what: &Path) {
+    let (verb, what) = (pc::wide("open"), pc::wide_path(what));
+    // SAFETY: both texts end in zero.
+    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
 }
 
 fn act(what: Act) {
@@ -543,18 +560,9 @@ fn act(what: Act) {
         Act::Logs => {
             let Some(dir) = app(|a| a.state_dir.join("logs")) else { return };
             let _ = std::fs::create_dir_all(&dir);
-            // SAFETY: both texts end in zero.
-            unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    pc::wide("open").as_ptr(),
-                    pc::wide_path(&dir).as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
+            open(&dir);
         }
+        Act::Open(what) => open(Path::new(what)),
     }
 }
 
@@ -678,7 +686,7 @@ fn key(vk: u16) {
         VK_TAB => act(Act::Page((now.1 + 1) % ui::PAGES)),
         VK_PRIOR => scroll(-300.0),
         VK_NEXT => scroll(300.0),
-        0x31..=0x35 => act(Act::Page(usize::from(vk - 0x31))),
+        0x31..=0x36 => act(Act::Page(usize::from(vk - 0x31))),
         _ => {}
     }
 }
@@ -803,6 +811,9 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_NEWS => {
             if let Some(done) = lock(&DONE).take() {
                 app(|a| {
+                    if let Some(dir) = done.sdk {
+                        a.kept.streamline = dir.display().to_string();
+                    }
                     if let Some(k) = done.shaders {
                         a.kept.shaders.retain(|s| *s != k);
                         a.kept.shaders.push(k);
@@ -882,6 +893,8 @@ fn main() {
         c.lpfnWndProc = Some(window);
         c.hInstance = instance;
         c.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        // (Its number in `build.rs`.)
+        c.hIcon = LoadIconW(instance, std::ptr::without_provenance(1));
         c.lpszClassName = class.as_ptr();
         c.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         RegisterClassW(&c);
@@ -930,6 +943,8 @@ fn main() {
             fonts: ui::Fonts::new(scale),
         };
         a.refresh();
+        let shared = a.shared.clone();
+        std::thread::spawn(move || shared.look());
         if !a.ready.configured {
             a.page = ui::FOLDERS;
         }

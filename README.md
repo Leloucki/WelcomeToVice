@@ -71,9 +71,9 @@ launcher confere e prepara.
 ```mermaid
 flowchart LR
     A["Baixar"] --> B["Escolher<br/>as pastas"]
-    B --> C["Preparar tudo"]
-    C --> D["Primeira partida"]
-    D --> E["Pipelines"]
+    B --> C["Instalar<br/>o que falta"]
+    C --> D["Preparar tudo"]
+    D --> E["Primeira partida"]
     E --> F["Jogar"]
 ```
 
@@ -100,18 +100,34 @@ Na página **Pastas**:
 | Jogo | A sua cópia, tirada do seu console. Se houver mais de um executável, escolha o do jogo no botão ao lado |
 | Cache | Shaders e pipelines. Disco rápido, 30 GB ou mais |
 | Saves | Saves, configurações do jogo e o `crashes.log` |
-| Streamline | Opcional, para o DLSS: a pasta `bin\x64` do SDK do NVIDIA Streamline, que não vem aqui |
+| Streamline | Para o DLSS. A página **Instalar** preenche sozinha |
 | Ajustes e Mudanças | Pode deixar como estão |
 
 Jogo, Cache e Saves têm de ficar **fora** da pasta do projeto.
 
-### 3. Prepare tudo
+### 3. Instale o que falta
+
+Na página **Instalar**, veja o que aparece como "falta" ou "não instalado" e clique
+em **Instalar**:
+
+| Item | De onde vem |
+|---|---|
+| Rust | winget (Rustlang.Rustup) |
+| Ferramentas MSVC | winget (Visual Studio Build Tools, alguns GB) |
+| DLSS | O SDK Streamline 2.14.16, do GitHub da própria NVIDIA (263 MB). O launcher confere o arquivo antes de usar. Só para placas NVIDIA |
+| Driver da placa | Abre o site do fabricante |
+| Arquivo de paginação | Abre a tela do Windows. Somado à RAM, o bom é 56 GB ou mais |
+
+Nada é instalado sem você confirmar. O DLSS é da NVIDIA e tem licença própria, que
+vem junto com ele.
+
+### 4. Prepare tudo
 
 Na página **Jogar**, clique em **Preparar tudo**. O launcher faz, nesta ordem:
 
 | Etapa | O que faz | Quanto leva |
 |---|---|---|
-| Verificar o PC | Procura o Rust e as ferramentas MSVC e oferece instalar o que falta | Segundos |
+| Verificar o PC | Confere o passo 3 e oferece instalar o que faltou | Segundos |
 | Compilar | Gera o programa a partir do código | Alguns minutos na primeira vez |
 | Shaders | Traduz os shaders da sua cópia | Uns 10 minutos |
 | Pipelines | Só a partir da segunda vez, depois de você jogar | Varia |
@@ -119,16 +135,16 @@ Na página **Jogar**, clique em **Preparar tudo**. O launcher faz, nesta ordem:
 No fim ele pergunta se abre o jogo. Dá para **Parar** quando quiser, e o que está
 acontecendo aparece na página **Registro**.
 
-### 4. Faça a primeira partida
+### 5. Faça a primeira partida
 
-Responda **Sim**, ou clique em **Jogar** quando quiser. A primeira partida é
-lenta: tela preta e 1 a 2 FPS por um tempo são normais, porque o programa está anotando as pipelines. Jogue alguns
-minutos e feche o jogo.
+Responda **Sim**, ou clique em **Jogar** quando quiser. A primeira partida é lenta:
+tela preta e 1 a 2 FPS por um tempo são normais, porque o programa está anotando as
+pipelines. Jogue alguns minutos e feche o jogo.
 
 O launcher então pergunta se pode preparar as pipelines dessa partida. Responda
 **Sim**: é isso que evita engasgos na próxima.
 
-### 5. Jogue e ajuste
+### 6. Jogue e ajuste
 
 Daí em diante é só abrir o launcher e clicar em **Jogar**.
 
@@ -164,8 +180,8 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <caminho do executável da sua cópia>
 ```
 
-Para o DLSS, aponte `VICTORY_STREAMLINE_DIR` para a pasta `bin\x64` do SDK do
-NVIDIA Streamline.
+Para o DLSS, baixe o SDK do NVIDIA Streamline e aponte `VICTORY_STREAMLINE_DIR`
+para a pasta `bin\x64` dele.
 
 </details>
 
