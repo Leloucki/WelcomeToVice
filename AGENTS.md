@@ -73,6 +73,7 @@ interoperabilidade; dados de teste sintéticos, gerados pelo nosso código.
 | `crates/victory-pipeline` | conversores e cache |
 | `crates/victory-game` | o que é específico do título |
 | `apps/victory` | a linha de comando (`victory run`, `translate`, `warm`, ...) |
+| `launcher` | o launcher com janela (fora do workspace) |
 | `xtask` | conferência da regra nº 1 e ganchos do git |
 
 O que este fork acrescentou e onde mais se mexe, tudo em `crates/victory-gpu/src`:
@@ -124,6 +125,18 @@ cargo test --workspace --all-features --locked -- --test-threads=1
 O caminho inteiro, na ordem em que foi feito no PC deste fork. Faça um passo de
 cada vez, mostre a saída à pessoa e só siga quando o passo anterior deu certo.
 Nada aqui baixa arquivo do jogo: a pessoa aponta para a cópia dela.
+
+**Atalho.** O `WelcomeToVice.cmd` gera e abre o launcher (pasta `launcher/`, um
+projeto Rust à parte), que faz estes passos por uma janela. Uma IA sem janela
+segue os passos abaixo.
+
+**As chaves têm de ser as mesmas nos três comandos.** O cache de shaders depende
+de algumas (`VICTORY_LDS_REGIONS`, `VICTORY_RT_CORES` e outras): preparar com
+umas e jogar com outras é preparar à toa. O conjunto com que o fork é jogado
+está em `scripts/ajustes.cmd`, e o launcher já usa o mesmo em tudo. Na mão, numa
+janela do `cmd`: `call scripts\ajustes.cmd` e, na mesma janela, os comandos
+`victory shaders`, `victory warm` e `victory run`. (O `scripts\play.ps1` usa um
+conjunto menor, o da base.)
 
 **1. Preparar o Windows.** Instale o Rust pelo rustup
 (`winget install --id Rustlang.Rustup -e`) e as ferramentas de compilação MSVC
@@ -213,8 +226,9 @@ Quase todo comportamento deste fork liga e desliga por variável de ambiente.
   que o código não lê. Então: não documente chave que não existe, não invente
   nome de exemplo com esse prefixo e, ao apagar uma chave, apague-a dos
   documentos. Vale para este arquivo.
-- `scripts/play.ps1` guarda o conjunto com que o fork é jogado. Mudar ali é
-  mudar o padrão de todo mundo: só com medida.
+- `scripts/ajustes.cmd` guarda o conjunto com que o fork é jogado. Mudar ali é
+  mudar o padrão de todo mundo: só com medida. A linha `rem` acima de cada chave
+  é o que o launcher mostra dela.
 - Mudou o que o tradutor de shaders produz? Aumente `TRANSLATOR_VERSION` em
   `crates/victory-shader/src/lib.rs`, senão o cache serve o shader antigo.
 

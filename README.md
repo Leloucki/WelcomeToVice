@@ -74,6 +74,13 @@ desligada por padrão, é hoje o único jeito de ver perto disso na tela.
 Windows 10/11, placa Direct3D 12 com shader model 6.6, Rust, as ferramentas de
 compilação MSVC e a sua própria cópia do jogo.
 
+O jeito fácil: baixe o projeto e abra o **`WelcomeToVice.cmd`**. Na primeira vez
+ele gera o launcher (`WelcomeToVice.exe`). Escolha as pastas e use **Preparar
+tudo**: ele confere o PC, compila o programa, prepara os shaders e as pipelines e
+abre o jogo. Os ajustes também mudam por lá.
+
+Na mão:
+
 ```powershell
 git clone https://github.com/oliedevofc/WelcomeToVice
 cd WelcomeToVice
