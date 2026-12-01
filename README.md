@@ -15,13 +15,6 @@ RAM**, com foco em **ray tracing ligado**.
 > material protegido. O projeto não tem vínculo com a desenvolvedora nem com a
 > distribuidora do jogo.
 
-> [!IMPORTANT]
-> **Vai usar IA neste projeto?** Toda IA que for trabalhar aqui (Claude Code,
-> Codex, Cursor e parecidas) **tem de ler o [AGENTS.md](AGENTS.md) inteiro antes
-> de mudar qualquer coisa** e seguir o que ele diz. Se a sua ferramenta não lê
-> esse arquivo sozinha, comece a conversa pedindo: *"leia o AGENTS.md e siga o
-> que ele diz"*.
-
 ## Como funciona
 
 ```mermaid
