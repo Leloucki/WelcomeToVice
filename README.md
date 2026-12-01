@@ -62,17 +62,99 @@ desligada por padrão, é hoje o único jeito de ver perto disso na tela.
 - Com ray tracing a VRAM fica no limite e às vezes faltam texturas.
 - Com 16 GB de RAM a cidade engasga ao andar.
 
-## Como rodar
+## Como jogar
 
-Windows 10/11, placa Direct3D 12 com shader model 6.6, Rust, as ferramentas de
-compilação MSVC e a sua própria cópia do jogo.
+Você precisa do Windows 10 ou 11, de uma placa Direct3D 12 com shader model 6.6,
+de uns 30 GB livres num disco rápido e da sua própria cópia do jogo. O resto o
+launcher confere e prepara.
 
-O jeito fácil: baixe o projeto e abra o **`WelcomeToVice.cmd`**. Na primeira vez
-ele gera o launcher (`WelcomeToVice.exe`). Escolha as pastas e use **Preparar
-tudo**: ele confere o PC, compila o programa, prepara os shaders e as pipelines e
-abre o jogo. Os ajustes também mudam por lá.
+```mermaid
+flowchart LR
+    A["Baixar"] --> B["Escolher<br/>as pastas"]
+    B --> C["Preparar tudo"]
+    C --> D["Primeira partida"]
+    D --> E["Pipelines"]
+    E --> F["Jogar"]
+```
 
-Na mão:
+### 1. Baixe o projeto e o launcher
+
+1. Nesta página, **Code > Download ZIP**. Extraia numa pasta curta, como
+   `C:\WelcomeToVice`.
+2. Baixe o `WelcomeToVice.exe` em
+   [Releases](https://github.com/oliedevofc/WelcomeToVice/releases/latest) e
+   coloque nessa mesma pasta.
+3. Abra o `WelcomeToVice.exe` normalmente, não como administrador.
+
+O `.exe` não é assinado, e o Windows pode avisar. Se preferir gerar o seu, abra o
+`WelcomeToVice.cmd`: ele compila o launcher a partir do código (precisa do Rust) e
+já o abre.
+
+### 2. Escolha as pastas
+
+Na página **Pastas**:
+
+| Pasta | O que escolher |
+|---|---|
+| Projeto | A pasta que você extraiu. O launcher costuma achar sozinho |
+| Jogo | A sua cópia, tirada do seu console. Se houver mais de um executável, escolha o do jogo no botão ao lado |
+| Cache | Shaders e pipelines. Disco rápido, 30 GB ou mais |
+| Saves | Saves, configurações do jogo e o `crashes.log` |
+| Streamline | Opcional, para o DLSS: a pasta `bin\x64` do SDK do NVIDIA Streamline, que não vem aqui |
+| Ajustes e Mudanças | Pode deixar como estão |
+
+Jogo, Cache e Saves têm de ficar **fora** da pasta do projeto.
+
+### 3. Prepare tudo
+
+Na página **Jogar**, clique em **Preparar tudo**. O launcher faz, nesta ordem:
+
+| Etapa | O que faz | Quanto leva |
+|---|---|---|
+| Verificar o PC | Procura o Rust e as ferramentas MSVC e oferece instalar o que falta | Segundos |
+| Compilar | Gera o programa a partir do código | Alguns minutos na primeira vez |
+| Shaders | Traduz os shaders da sua cópia | Uns 10 minutos |
+| Pipelines | Só a partir da segunda vez, depois de você jogar | Varia |
+
+No fim ele pergunta se abre o jogo. Dá para **Parar** quando quiser, e o que está
+acontecendo aparece na página **Registro**.
+
+### 4. Faça a primeira partida
+
+Responda **Sim**, ou clique em **Jogar** quando quiser. A primeira partida é
+lenta: tela preta e 1 a 2 FPS por um tempo são normais, porque o programa está anotando as pipelines. Jogue alguns
+minutos e feche o jogo.
+
+O launcher então pergunta se pode preparar as pipelines dessa partida. Responda
+**Sim**: é isso que evita engasgos na próxima.
+
+### 5. Jogue e ajuste
+
+Daí em diante é só abrir o launcher e clicar em **Jogar**.
+
+- **Ajustes rápidos** (ray tracing, DLSS, geração de quadros, distância de
+  detalhe, texturas) ficam na própria página **Jogar**.
+- **Todos os ajustes** ficam na página **Ajustes**: passe o mouse para ver o que
+  cada um faz, troque nas setas e use o botão direito para voltar ao padrão. Valem
+  na próxima vez que abrir o jogo.
+- **Dentro do jogo**, a tecla **F1** abre o menu.
+
+| Quando | O que fazer na página Preparar |
+|---|---|
+| Atualizou o driver da placa | **Pipelines usadas** |
+| Passou por lugares novos e engasgou | **Pipelines usadas** |
+| Baixou uma versão nova do projeto | **Tudo, na ordem** |
+| "Shaders" voltou a aparecer "a preparar" | **Preparar os shaders** |
+| O jogo fechou sozinho | Veja o `crashes.log` na pasta dos saves e o botão **Pasta dos logs**, na página Registro |
+
+O launcher é novo: se algo falhar, abra uma
+[issue](https://github.com/oliedevofc/WelcomeToVice/issues) com o texto da página
+Registro, sem arquivos do jogo.
+
+<details>
+<summary>Sem o launcher, pelo terminal</summary>
+
+Precisa do Rust e das ferramentas de compilação MSVC.
 
 ```powershell
 git clone https://github.com/oliedevofc/WelcomeToVice
@@ -82,8 +164,10 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <caminho do executável da sua cópia>
 ```
 
-Para o DLSS é preciso o SDK do NVIDIA Streamline, que não vem aqui: aponte
-`VICTORY_STREAMLINE_DIR` para a pasta `bin\x64` dele.
+Para o DLSS, aponte `VICTORY_STREAMLINE_DIR` para a pasta `bin\x64` do SDK do
+NVIDIA Streamline.
+
+</details>
 
 Os detalhes técnicos ficam em [docs/](docs/): comandos e chaves em
 [README-fxceless.md](docs/README-fxceless.md), medições em
