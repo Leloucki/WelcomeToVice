@@ -8,13 +8,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::settings::{Setting, plain_title};
 use crate::steps::{COMMIT, Kind, Part, Step, lock, took};
-use crate::{Act, App, Place, pc};
+use crate::{Act, App, Place, pc, update};
 
-pub const PAGES: usize = 6;
-pub const SETTINGS: usize = 3;
-pub const FOLDERS: usize = 4;
-pub const LOG: usize = 5;
-const NAMES: [&str; PAGES] = ["Jogar", "Instalar", "Preparar", "Ajustes", "Pastas", "Registro"];
+pub const PAGES: usize = 7;
+pub const HOME: usize = 0;
+pub const SETTINGS: usize = 4;
+pub const FOLDERS: usize = 5;
+pub const LOG: usize = 6;
+const NAMES: [&str; PAGES] = ["Início", "Jogar", "Instalar", "Preparar", "Ajustes", "Pastas", "Registro"];
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | g << 8 | b << 16
@@ -185,7 +186,40 @@ impl Pen<'_> {
         self.text_flags(b, text, font, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_CENTER);
     }
     fn wrap(&self, b: Box2, text: &str, font: HFONT, color: COLORREF) {
-        self.text_flags(b, text, font, color, DT_WORDBREAK | DT_END_ELLIPSIS);
+        // (A line that would be cut is left out.)
+        self.text_flags(b, text, font, color, DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+    }
+    /// How tall `text` comes out wrapped at `w`.
+    fn height(&self, w: f32, text: &str, font: HFONT) -> f32 {
+        let mut t: Vec<u16> = text.encode_utf16().collect();
+        let mut r = self.rect(Box2 { x: 0.0, y: 0.0, w, h: 1.0 });
+        if t.is_empty() || r.right <= 0 {
+            return 0.0;
+        }
+        let len = t.len() as i32;
+        t.extend([0; 8]);
+        // SAFETY: the text's length is given, with room after it; only the rectangle is written.
+        unsafe {
+            SelectObject(self.dc, font);
+            DrawTextW(self.dc, t.as_mut_ptr(), len, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        }
+        (r.bottom - r.top) as f32 / self.s
+    }
+    /// Lines one under another, as many as fit, and only the last one shown cut short.
+    /// (Windows would squeeze everything that does not fit into the last line.)
+    fn lines_fit(&self, b: Box2, lines: &[String], font: HFONT, color: COLORREF) {
+        let one = self.height(b.w, "X", font);
+        let mut shown = String::new();
+        for line in lines {
+            if !shown.is_empty() && self.height(b.w, &shown, font) + one > b.h + 0.5 {
+                break;
+            }
+            shown = if shown.is_empty() { line.clone() } else { format!("{shown}\r\n{line}") };
+            if self.height(b.w, &shown, font) > b.h + 0.5 {
+                break;
+            }
+        }
+        self.wrap(b, &shown, font, color);
     }
     fn width(&self, text: &str, font: HFONT) -> f32 {
         let t: Vec<u16> = text.encode_utf16().collect();
@@ -409,14 +443,238 @@ fn all(a: &App, p: &mut Pen) {
     let area = Box2 { x, y: TOP, w: w - x - 36.0, h: h - BAR_H - TOP };
     p.text(Box2 { x, y: 26.0, w: area.w, h: 48.0 }, &NAMES[a.page].to_uppercase(), p.fonts.title, TEXT);
     match a.page {
-        0 => play(a, p, area),
-        1 => install(a, p, area),
-        2 => prepare(a, p, area),
+        HOME => home(a, p, area),
+        1 => play(a, p, area),
+        2 => install(a, p, area),
+        3 => prepare(a, p, area),
         SETTINGS => settings(a, p, area),
         FOLDERS => folders(a, p, area),
         _ => log(a, p, area),
     }
     bar(a, p, w, h);
+}
+
+/// One thing of the PC on the main page: its name, how it stands, maybe a button.
+fn entry(p: &mut Pen, (x, y, w): (f32, f32, f32), name: &str, (value, color): (&str, COLORREF), button: Option<(&str, Act, bool)>) {
+    let text_w = if button.is_some() { w - 120.0 } else { w };
+    p.text(Box2 { x, y, w: text_w, h: 22.0 }, &name.to_uppercase(), p.fonts.head, TEXT);
+    p.text(Box2 { x, y: y + 22.0, w: text_w, h: 22.0 }, value, p.fonts.small, color);
+    if let Some((label, act, able)) = button {
+        p.button(Box2 { x: x + w - 110.0, y: y + 5.0, w: 110.0, h: 34.0 }, label, act, false, able);
+    }
+}
+
+/// The last lines of what runs (or ran), as the log page shows them.
+fn log_tail(a: &App, p: &mut Pen, b: Box2, title: &str) {
+    let log = lock(&a.shared.log);
+    let lines: Vec<&(Kind, String)> = log.iter().filter(|l| !l.1.is_empty()).collect();
+    let fit = ((b.h - 30.0) / 18.0).floor().max(0.0) as usize;
+    if lines.is_empty() || fit == 0 {
+        return;
+    }
+    p.text(Box2 { h: 26.0, ..b }, title, p.fonts.head, DIM);
+    for (n, (kind, text)) in lines[lines.len().saturating_sub(fit)..].iter().enumerate() {
+        let color = match kind {
+            Kind::Good => GOOD,
+            Kind::Warn => WARN,
+            Kind::Bad => BAD,
+            Kind::Dim => FAINT,
+            Kind::Head => DIM,
+            Kind::Plain => TEXT,
+        };
+        let text = if *kind == Kind::Head { text.to_uppercase() } else { text.replace('\t', "    ") };
+        p.text(Box2 { x: b.x, y: b.y + 30.0 + n as f32 * 18.0, w: b.w, h: 18.0 }, &text, p.fonts.mono, color);
+    }
+}
+
+/// What a version says of itself, in a few plain lines.
+fn plain_notes(body: &str, most: usize) -> Vec<String> {
+    body.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.starts_with("![") && !l.starts_with('<') && !l.contains("SHA-256"))
+        .map(|l| l.trim_start_matches(['*', '-', '>', ' ']).replace("**", "").replace('`', ""))
+        .filter(|l| !l.is_empty())
+        .take(most)
+        .collect()
+}
+
+/// The newest version on GitHub against the one here: what to say, its color, whether to offer it.
+fn latest_word(a: &App, news: &crate::steps::News) -> (String, COLORREF, bool) {
+    match &news.releases {
+        None => ("procurando...".into(), DIM, false),
+        Some(Err(e)) => (format!("sem resposta ({e})"), WARN, false),
+        Some(Ok(all)) => match update::latest(all) {
+            None => ("nenhuma versão publicada ainda".into(), DIM, false),
+            Some(r) if a.git => (format!("{} (atualize esta pasta pelo git)", r.tag), DIM, false),
+            Some(r) if !a.version.is_empty() && !update::newer(&r.tag, &a.version) => (format!("{}: em dia", r.tag), GOOD, false),
+            Some(r) => (format!("{} de {}: nova", r.tag, r.date), WARN, true),
+        },
+    }
+}
+
+fn home(a: &App, p: &mut Pen, b: Box2) {
+    if !a.ready.project {
+        return installer(a, p, b);
+    }
+    let free = !a.shared.busy.load(SeqCst);
+    let news = lock(&a.shared.news).clone();
+    let half = (b.w * 0.5).floor();
+    let lw = half - 24.0;
+    p.text(Box2 { x: b.x, y: b.y, w: lw, h: 26.0 }, "VERSÃO", p.fonts.head, DIM);
+    let mut y = b.y + 32.0;
+    let here = if a.git {
+        "clone do git".to_owned()
+    } else if a.version.is_empty() {
+        "não diz (baixada à mão)".to_owned()
+    } else {
+        a.version.clone()
+    };
+    p.fact(b.x, y, lw, "Esta pasta", &here, TEXT);
+    let (text, color, can) = latest_word(a, &news);
+    p.fact(b.x, y + 28.0, lw, "No GitHub", &text, color);
+    y += 66.0;
+    p.button(Box2 { x: b.x, y, w: 170.0, h: 40.0 }, "Atualizar", Act::Run(Step::Update), can, free && can);
+    let look = if news.looking { "Procurando" } else { "Procurar" };
+    p.button(Box2 { x: b.x + 180.0, y, w: 150.0, h: 40.0 }, look, Act::Look, false, !news.looking);
+    y += 62.0;
+
+    p.text(Box2 { x: b.x, y, w: lw, h: 26.0 }, "ESTE PC", p.fonts.head, DIM);
+    y += 32.0;
+    let have = if a.card.nvidia { update::nvidia_version(&a.card.driver).unwrap_or_else(|| a.card.driver.clone()) } else { a.card.driver.clone() };
+    let site = |url: &str| Some(("Site", Act::Web(url.into()), true));
+    let (value, color, button) = if !a.card.nvidia {
+        (format!("{}, {have}", a.card.name), TEXT, site(if a.card.name.contains("Intel") { "https://www.intel.com/content/www/us/en/download-center/home.html" } else { "https://www.amd.com/support" }))
+    } else {
+        match &news.driver {
+            None => (format!("{have}: procurando o mais novo na NVIDIA..."), DIM, None),
+            Some(Ok(d)) if update::newer_driver(&d.version, &have) => {
+                (format!("{have}; novo: {} de {}", d.version, d.date), WARN, Some(("Baixar", Act::Web(d.page.clone()), true)))
+            }
+            Some(Ok(d)) => (format!("{have}: em dia (o mais novo é {})", d.version), GOOD, None),
+            Some(Err(e)) => (format!("{have}: não consegui ver ({e})"), DIM, site("https://www.nvidia.com/drivers")),
+        }
+    };
+    entry(p, (b.x, y, lw), "Driver da placa", (&value, color), button);
+    y += 52.0;
+    let tools = *lock(&a.shared.tools);
+    let rust = match (&news.rust, tools.map(|t| t.0)) {
+        (_, Some(false)) => ("falta o Rust".to_owned(), WARN),
+        (Some((ch, Some(true))), _) => (format!("Rust {ch}"), GOOD),
+        (Some((ch, _)), _) => (format!("Rust {ch} baixa ao compilar"), WARN),
+        (None, _) => ("Rust".to_owned(), DIM),
+    };
+    let msvc = match (tools.map(|t| t.1), &news.msvc) {
+        (Some(false), _) => ("faltam as MSVC".to_owned(), WARN),
+        (_, Some(v)) => (format!("Build Tools {v}"), GOOD),
+        _ => ("Build Tools".to_owned(), DIM),
+    };
+    let color = if rust.1 == WARN || msvc.1 == WARN { WARN } else { rust.1 };
+    entry(p, (b.x, y, lw), "Ferramentas", (&format!("{} · {}", rust.0, msvc.0), color), Some(("Atualizar", Act::Run(Step::Tools), free)));
+    y += 52.0;
+    let (value, color, button) = match (a.card.nvidia, &a.ctx.sdk) {
+        (false, _) => ("só para placas NVIDIA RTX".to_owned(), DIM, None),
+        (_, Some(_)) => (format!("Streamline 2.14.16, o do projeto · DLSS {}", if a.dlss.is_empty() { "?" } else { &a.dlss }), GOOD, None),
+        _ => ("não instalado".to_owned(), WARN, Some(("Instalar", Act::Run(Step::Install(Part::Dlss)), free))),
+    };
+    entry(p, (b.x, y, lw), "DLSS", (&value, color), button);
+    y += 62.0;
+    log_tail(a, p, Box2 { x: b.x, y, w: lw, h: b.y + b.h - y }, "AGORA");
+
+    // What is new, and what was done here.
+    let x = b.x + half + 6.0;
+    let w = b.w - half - 6.0;
+    p.text(Box2 { x, y: b.y, w, h: 26.0 }, "NOVIDADES", p.fonts.head, DIM);
+    p.button(Box2 { x: x + w - 150.0, y: b.y - 4.0, w: 150.0, h: 30.0 }, "Todas", Act::Web(format!("https://github.com/{}/releases", update::REPO)), false, true);
+    let mut y = b.y + 36.0;
+    let bottom = b.y + b.h - 96.0;
+    match &news.releases {
+        Some(Ok(all)) if !all.is_empty() => {
+            for r in all {
+                if y + 70.0 > bottom {
+                    break;
+                }
+                p.text(Box2 { x, y, w: w - 90.0, h: 24.0 }, &format!("{}  ·  {}", r.tag, r.date), p.fonts.head, TEXT);
+                if r.tag == a.version {
+                    p.right(Box2 { x, y, w, h: 24.0 }, "instalada", p.fonts.small, GOOD);
+                }
+                y += 24.0;
+                if r.name != r.tag {
+                    p.text(Box2 { x, y, w, h: 20.0 }, &r.name, p.fonts.body, TEXT);
+                    y += 21.0;
+                }
+                let notes = plain_notes(&r.body, 4);
+                if !notes.is_empty() {
+                    let h = (bottom - y).min(58.0);
+                    p.lines_fit(Box2 { x, y, w, h }, &notes, p.fonts.small, DIM);
+                    y += h;
+                }
+                y += 12.0;
+            }
+        }
+        Some(Ok(_)) => p.text(Box2 { x, y, w, h: 22.0 }, "Nenhuma versão publicada ainda.", p.fonts.small, DIM),
+        Some(Err(_)) => p.text(Box2 { x, y, w, h: 22.0 }, "Sem resposta do GitHub agora.", p.fonts.small, DIM),
+        None => p.text(Box2 { x, y, w, h: 22.0 }, "Procurando...", p.fonts.small, DIM),
+    }
+    let y = bottom + 10.0;
+    p.fill(Box2 { x, y, w, h: 1.0 }, PANEL);
+    p.text(Box2 { x, y: y + 6.0, w, h: 24.0 }, "FEITO AQUI", p.fonts.head, DIM);
+    if a.history.is_empty() {
+        p.text(Box2 { x, y: y + 32.0, w, h: 18.0 }, "Nenhuma instalação ou atualização ainda.", p.fonts.small, FAINT);
+    }
+    for (n, line) in a.history.iter().rev().take(3).enumerate() {
+        p.text(Box2 { x, y: y + 32.0 + n as f32 * 18.0, w, h: 18.0 }, line, p.fonts.small, DIM);
+    }
+}
+
+/// The main page out of any project: where to install, and the button.
+fn installer(a: &App, p: &mut Pen, b: Box2) {
+    let free = !a.shared.busy.load(SeqCst);
+    let news = lock(&a.shared.news).clone();
+    p.text(Box2 { h: 26.0, ..b }, "INSTALAR NESTE PC", p.fonts.head, DIM);
+    p.wrap(
+        Box2 { y: b.y + 32.0, h: 66.0, ..b },
+        "O WelcomeToVice ainda não está neste PC. O instalador baixa do GitHub só o código do projeto (nada do jogo), \
+         põe este launcher junto, cria atalhos na Área de Trabalho e no Menu Iniciar e aparece em Aplicativos do Windows, \
+         de onde se desinstala. A cópia do jogo continua sendo a sua.",
+        p.fonts.body,
+        TEXT,
+    );
+    let mut y = b.y + 112.0;
+    let to = a.install_to();
+    p.text(Box2 { x: b.x, y, w: 130.0, h: 40.0 }, "PASTA", p.fonts.head, TEXT);
+    let path_flags = DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS;
+    p.text_flags(Box2 { x: b.x + 130.0, y, w: b.w - 290.0, h: 40.0 }, &to.display().to_string(), p.fonts.body, TEXT, path_flags);
+    p.button(Box2 { x: b.x + b.w - 130.0, y: y + 2.0, w: 130.0, h: 36.0 }, "Escolher", Act::Pick(Place::Install), false, free);
+    y += 40.0;
+    let (room, color) = match pc::free_gb(&to) {
+        Some(f) if f < 15.0 => (format!("Só {f:.0} GB livres nesse disco: o programa compilado ocupa uns 10 GB."), WARN),
+        Some(f) => (format!("{f:.0} GB livres nesse disco (o programa compilado ocupa uns 10 GB)."), DIM),
+        None => (String::new(), DIM),
+    };
+    let why = update::cannot_install(&to);
+    let (room, color) = match &why {
+        Some(w) => (w.clone(), WARN),
+        None => (room, color),
+    };
+    p.text(Box2 { x: b.x + 130.0, y, w: b.w - 130.0, h: 22.0 }, &room, p.fonts.small, color);
+    y += 40.0;
+    let (text, color, ready) = match &news.releases {
+        None => ("procurando a mais nova...".to_owned(), DIM, false),
+        Some(Err(e)) => (format!("sem resposta do GitHub ({e})"), BAD, false),
+        Some(Ok(all)) => match update::latest(all) {
+            Some(r) => (format!("{} de {}", r.tag, r.date), GOOD, true),
+            None => ("nenhuma publicada ainda".to_owned(), WARN, false),
+        },
+    };
+    p.fact(b.x, y, b.w, "Versão", &text, color);
+    y += 46.0;
+    p.button(Box2 { x: b.x, y, w: 230.0, h: 60.0 }, "Instalar", Act::Run(Step::Setup), true, free && ready && why.is_none());
+    p.button(Box2 { x: b.x + 250.0, y, w: 230.0, h: 60.0 }, "Já tenho a pasta", Act::Pick(Place::Root), false, free);
+    if !ready && !news.looking {
+        p.button(Box2 { x: b.x + 500.0, y, w: 150.0, h: 60.0 }, "Procurar", Act::Look, false, true);
+    }
+    y += 84.0;
+    log_tail(a, p, Box2 { x: b.x, y, w: b.w, h: b.y + b.h - y }, "AGORA");
 }
 
 fn pipelines_word(a: &App) -> (&'static str, COLORREF) {
@@ -489,10 +747,17 @@ fn play(a: &App, p: &mut Pen, b: Box2) {
         }
     }
     let by = b.y + b.h - 92.0;
-    p.button(Box2 { x: b.x, y: by, w: 230.0, h: 60.0 }, "Jogar", Act::Run(Step::Play), true, free && r.configured && r.built);
-    p.button(Box2 { x: b.x + 250.0, y: by, w: 190.0, h: 60.0 }, "Preparar tudo", Act::Run(Step::All), false, free && r.project);
+    let can_play = free && r.settings && r.configured && r.built;
+    p.button(Box2 { x: b.x, y: by, w: 230.0, h: 60.0 }, "Jogar", Act::Run(Step::Play), true, can_play);
+    p.button(Box2 { x: b.x + 250.0, y: by, w: 190.0, h: 60.0 }, "Preparar tudo", Act::Run(Step::All), false, free && r.project && r.settings);
     let note = if !r.project {
         "Não achei a pasta do projeto: escolha em Pastas."
+    } else if !r.settings {
+        if a.kept.base.is_empty() {
+            "Faltam os ajustes do projeto: esta pasta é antiga. Baixe o projeto de novo e ponha o launcher nela."
+        } else {
+            "O arquivo de ajustes escolhido em Pastas está vazio."
+        }
     } else if !r.configured {
         "Comece por Pastas: diga onde está a sua cópia do jogo."
     } else if !r.built || !r.shaders {
@@ -536,6 +801,16 @@ fn prepare(a: &App, p: &mut Pen, b: Box2) {
         p.button(Box2 { x: b.x + b.w - 130.0, y: y + 11.0, w: 130.0, h: 38.0 }, "Fazer", Act::Run(step), false, free && able);
         y += 66.0;
     }
+    let on = a.ctx.auto_warm;
+    p.text(Box2 { x: b.x, y: y + 4.0, w: b.w - 280.0, h: 28.0 }, "DEPOIS DE JOGAR", p.fonts.head, TEXT);
+    p.text(
+        Box2 { x: b.x, y: y + 32.0, w: b.w - 340.0, h: 22.0 },
+        "Prepara sozinho as pipelines novas quando o jogo fecha. Dá para parar; continua da próxima vez.",
+        p.fonts.small,
+        DIM,
+    );
+    p.right(Box2 { x: b.x + b.w - 350.0, y: y + 6.0, w: 200.0, h: 46.0 }, if on { "ligado" } else { "desligado" }, p.fonts.small, if on { GOOD } else { DIM });
+    p.button(Box2 { x: b.x + b.w - 130.0, y: y + 11.0, w: 130.0, h: 38.0 }, "Mudar", Act::AutoWarm, false, true);
 }
 
 /// A thing that can be installed: its name, what it is, how it stands, what its button says and does, whether now.
@@ -557,6 +832,19 @@ fn install(a: &App, p: &mut Pen, b: Box2) {
         _ => ("não instalado", WARN),
     };
     let site = if a.card.nvidia { "https://www.nvidia.com/drivers" } else { "https://www.amd.com/support" };
+    let have = if a.card.nvidia { update::nvidia_version(&a.card.driver).unwrap_or_else(|| a.card.driver.clone()) } else { a.card.driver.clone() };
+    let newest = match &lock(&a.shared.news).driver {
+        Some(Ok(d)) if update::newer_driver(&d.version, &have) => Some(d.clone()),
+        _ => None,
+    };
+    let (driver_word, driver_button, driver_act) = match &newest {
+        Some(d) => (("há um novo", WARN), "Baixar", Act::Web(d.page.clone())),
+        None => (("", DIM), "Abrir o site", Act::Web(site.into())),
+    };
+    let driver_help = match &newest {
+        Some(d) => format!("{}, driver {have}; o {} saiu em {}. Depois de trocar, prepare as pipelines.", a.card.name, d.version, d.date),
+        None => format!("{}, driver {have}. Depois de trocar, prepare as pipelines.", a.card.name),
+    };
     let part = |part: Part| Act::Run(Step::Install(part));
     let things: [Thing; 5] = [
         ("Rust", "Compila o programa. Pelo winget.".into(), word(rust), "Instalar", part(Part::Rust), free && rust == Some(false)),
@@ -576,14 +864,7 @@ fn install(a: &App, p: &mut Pen, b: Box2) {
             part(Part::Dlss),
             free && a.card.nvidia && a.ctx.sdk.is_none(),
         ),
-        (
-            "Driver da placa",
-            format!("{}, driver {}. Depois de trocar, prepare as pipelines.", a.card.name, a.card.driver),
-            ("", DIM),
-            "Abrir o site",
-            Act::Open(site),
-            true,
-        ),
+        ("Driver da placa", driver_help, driver_word, driver_button, driver_act, true),
         (
             "Arquivo de paginação",
             format!("{ram:.0} GB de RAM, {commit:.0} GB com ele; o bom é {COMMIT:.0} ou mais. Avançado > Memória virtual."),

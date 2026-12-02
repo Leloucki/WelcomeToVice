@@ -15,6 +15,35 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::*;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+/// `WTV_TESTE_FORA_DA_TELA=1`, for tests made while the player plays: the window opens out of the screen and
+/// without the focus, no box asks or tells anything (a question is a no, but the one of uninstalling), and only a
+/// launcher that is this very program is opened again. Those it opens inherit it.
+pub fn testing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WTV_TESTE_FORA_DA_TELA").is_some_and(|v| v == "1"))
+}
+
+/// This program's SHA-256 as it was when it started: once an update renamed it, Windows still gives the old path,
+/// where the new one is.
+pub fn own_sha() -> Option<String> {
+    static SUM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SUM.get_or_init(|| std::env::current_exe().ok().and_then(|me| sha256(&me).ok())).clone()
+}
+
+/// UTC as written by GitHub (`2026-12-02T03:10:00Z`), as the day it was here.
+pub fn local_day(iso: &str) -> Option<String> {
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let n = |from: usize, to: usize| iso.get(from..to)?.parse::<u16>().ok();
+    // SAFETY: a plain structure.
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    (utc.wYear, utc.wMonth, utc.wDay) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    (utc.wHour, utc.wMinute) = (n(11, 13).unwrap_or(12), n(14, 16).unwrap_or(0));
+    // SAFETY: both are SYSTEMTIMEs; no zone given is this PC's.
+    let mut here: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let t = if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut here) } != 0 { here } else { utc };
+    Some(format!("{:02}/{:02}/{:04}", t.wDay, t.wMonth, t.wYear))
+}
+
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -187,15 +216,54 @@ pub fn sha256(path: &Path) -> std::io::Result<String> {
     Ok(sum.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// `20261130_2345`.
-pub fn stamp() -> String {
+fn local_time() -> SYSTEMTIME {
     // SAFETY: a plain structure the call fills.
-    let t = unsafe {
+    unsafe {
         let mut t: SYSTEMTIME = std::mem::zeroed();
         GetLocalTime(&mut t);
         t
-    };
+    }
+}
+
+/// `20261130_2345`.
+pub fn stamp() -> String {
+    let t = local_time();
     format!("{:04}{:02}{:02}_{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+}
+
+/// `30/11/2026 23:45`.
+pub fn now_text() -> String {
+    let t = local_time();
+    format!("{:02}/{:02}/{:04} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute)
+}
+
+/// Windows' build (22000 and up: Windows 11).
+pub fn windows_build() -> u32 {
+    reg(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|b| b.trim().parse().ok()).unwrap_or(0)
+}
+
+/// A program's or library's version, as its properties show it.
+pub fn file_version(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+    let name = wide_path(path);
+    // SAFETY: the block is as long as Windows said; what it points into lies in it.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        if GetFileVersionInfoW(name.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(block.as_ptr().cast(), wide("\\").as_ptr(), &mut info, &mut len) == 0 || info.is_null() {
+            return None;
+        }
+        let f = &*(info as *const VS_FIXEDFILEINFO);
+        Some(format!("{}.{}.{}.{}", f.dwFileVersionMS >> 16, f.dwFileVersionMS & 0xFFFF, f.dwFileVersionLS >> 16, f.dwFileVersionLS & 0xFFFF))
+    }
 }
 
 #[cfg(test)]

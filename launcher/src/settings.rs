@@ -108,7 +108,9 @@ pub fn changes(text: &str) -> BTreeMap<String, String> {
 }
 
 pub fn read(path: &Path) -> String {
-    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    // (Without the mark Notepad may put in front: the first line would not be read.)
+    let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text)
 }
 
 /// `text` with `name` set to `value`, or with no line of it; every other line as it was.

@@ -2,13 +2,18 @@
 //! settings and plays. It downloads nothing of the title: the player points at their own copy. What it can install
 //! (Rust, the compiler, NVIDIA's SDK) comes from whoever makes it, once the player said yes.
 //!
-//! `--raiz <folder>` names the project's folder; else it is the one the program lies in.
+//! `--raiz <folder>` names the project's folder; else it is the one the program lies in. Out of any project it is
+//! the installer: it fetches the project's code (never anything of the title) and puts itself beside it.
+//! `--desinstalar` takes away what it installed; `--instalado` and `--atualizado <de>` are what it tells the
+//! launcher it opens after installing or updating.
 #![windows_subsystem = "windows"]
 
+mod json;
 mod pc;
 mod settings;
 mod steps;
 mod ui;
+mod update;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -44,6 +49,8 @@ pub enum Place {
     Streamline,
     Base,
     Changes,
+    /// Where a new installation goes.
+    Install,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -64,6 +71,12 @@ pub enum Act {
     Logs,
     /// A page, or a program of Windows.
     Open(&'static str),
+    /// A page found on the internet (only `https://`).
+    Web(String),
+    /// Ask the internet again what is new.
+    Look,
+    /// Whether the pipelines are made as soon as the title closes.
+    AutoWarm,
 }
 
 /// What the launcher remembers (`launcher.ini`).
@@ -77,11 +90,14 @@ pub struct Kept {
     changes: String,
     warmed: String,
     shaders: Vec<String>,
+    install_to: String,
+    /// "0": the pipelines of a game are not made when it closes.
+    auto_warm: String,
 }
 
 impl Kept {
     fn read(file: &Path) -> Kept {
-        let mut k = Kept { console: "series-s".into(), ..Kept::default() };
+        let mut k = Kept { console: "series-s".into(), auto_warm: "1".into(), ..Kept::default() };
         for line in settings::read(file).lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
             let value = value.trim().to_owned();
@@ -93,6 +109,8 @@ impl Kept {
                 "base" => k.base = value,
                 "changes" => k.changes = value,
                 "warmed" => k.warmed = value,
+                "install_to" => k.install_to = value,
+                "auto_pipelines" if value == "0" => k.auto_warm = value,
                 "shaders" => k.shaders.push(value),
                 _ => {}
             }
@@ -109,6 +127,8 @@ impl Kept {
             ("base", &self.base),
             ("changes", &self.changes),
             ("warmed", &self.warmed),
+            ("install_to", &self.install_to),
+            ("auto_pipelines", &self.auto_warm),
         ] {
             text += &format!("{n}={v}\r\n");
         }
@@ -146,12 +166,20 @@ pub struct App {
     pub edit: Option<(HWND, Editing)>,
     pub shared: Arc<Shared>,
     pub fonts: ui::Fonts,
+    /// The project's version here (empty: it does not say), whether it is a clone of git, what was updated.
+    pub version: String,
+    pub git: bool,
+    pub history: Vec<String>,
+    /// The DLSS library's version, where Streamline is.
+    pub dlss: String,
 }
 
 /// What is prepared, looked at now and then.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Ready {
     pub project: bool,
+    /// Whether the settings file has any.
+    pub settings: bool,
     pub configured: bool,
     pub built: bool,
     pub shaders: bool,
@@ -199,7 +227,11 @@ impl App {
             Place::Streamline => PathBuf::from(&self.kept.streamline),
             Place::Base => self.base_file(),
             Place::Changes => self.changes_file(),
+            Place::Install => self.install_to(),
         }
+    }
+    pub fn install_to(&self) -> PathBuf {
+        PathBuf::from(if self.kept.install_to.is_empty() { update::DEFAULT_DIR } else { &self.kept.install_to })
     }
 
     /// Reads everything again: the files may have been changed by the title's own menu or by hand.
@@ -226,18 +258,29 @@ impl App {
             exe,
             console: self.kept.console.clone(),
             changes: self.changes_file(),
+            base_file: self.base_file(),
+            own_base: !self.kept.base.is_empty(),
             base: self.base.clone(),
             over: self.over.clone(),
             sdk,
             all: BTreeMap::new(),
             shaders_done: self.kept.shaders.clone(),
             warmed: self.kept.warmed.clone(),
+            install_to: self.install_to(),
+            auto_warm: self.kept.auto_warm != "0",
         };
+        if before.3 != self.ctx.sdk {
+            self.dlss = self.ctx.sdk.as_ref().and_then(|d| pc::file_version(&d.join("nvngx_dlss.dll"))).unwrap_or_default();
+        }
+        self.version = update::installed(&self.root).map(|i| i.tag).unwrap_or_default();
+        self.git = self.root.join(".git").exists();
+        self.history = update::history(&self.state_dir);
         self.ctx.settle();
         self.ready = Ready {
             project: self.root.join(".victory-root").is_file(),
+            settings: self.ctx.settings_missing().is_none(),
             configured: self.ctx.configured(),
-            built: self.ctx.victory().is_file(),
+            built: self.ctx.engine_current(),
             shaders: self.ctx.shaders_ready(),
             known: self.ctx.known(),
             warm: self.ctx.warm_ready(),
@@ -311,6 +354,10 @@ impl App {
 }
 
 fn tell(text: &str) {
+    if pc::testing() {
+        app(|a| a.shared.say(Kind::Warn, text.replace('\n', " ")));
+        return;
+    }
     let owner = app(|a| a.hwnd).unwrap_or_default();
     // SAFETY: both texts end in zero.
     unsafe { MessageBoxW(owner, pc::wide(text).as_ptr(), pc::wide("WelcomeToVice").as_ptr(), MB_OK | MB_ICONINFORMATION) };
@@ -369,7 +416,27 @@ fn pick_file(title: &str, filter: &str, dir: &Path, new: bool) -> Option<PathBuf
 
 const SETS: &str = "Arquivo de ajustes (*.cmd)\0*.cmd\0Todos\0*.*\0";
 
+/// Where to install: a folder chosen gets one of its own inside, unless it is empty or already so called.
+fn pick_install() {
+    let Some(got) = pick_folder("Onde instalar o WelcomeToVice (um disco rápido, uns 15 GB livres)") else { return };
+    let empty = std::fs::read_dir(&got).is_ok_and(|mut d| d.next().is_none());
+    let named = got.file_name().is_some_and(|n| n.eq_ignore_ascii_case("WelcomeToVice"));
+    let to = if empty || named { got } else { got.join("WelcomeToVice") };
+    if let Some(why) = update::cannot_install(&to) {
+        return tell(&why);
+    }
+    app(|a| {
+        a.kept.install_to = to.display().to_string();
+        a.keep();
+        a.refresh();
+        a.redraw();
+    });
+}
+
 fn pick(place: Place) {
+    if place == Place::Install {
+        return pick_install();
+    }
     let Some((root, now)) = app(|a| (a.root.clone(), a.place(place))) else { return };
     let dir = now.parent().map(Path::to_path_buf).unwrap_or_default();
     let got = match place {
@@ -380,6 +447,7 @@ fn pick(place: Place) {
         Place::Cache => pick_folder("Pasta do cache (disco rápido, 30 GB ou mais)"),
         Place::Data => pick_folder("Pasta dos saves"),
         Place::Streamline => pick_folder("Pasta bin\\x64 do SDK do NVIDIA Streamline"),
+        Place::Install => None,
     };
     let Some(got) = got else { return };
     match place {
@@ -407,6 +475,7 @@ fn pick(place: Place) {
             Place::Streamline => a.kept.streamline = text,
             Place::Base => a.kept.base = text,
             Place::Changes => a.kept.changes = text,
+            Place::Install => a.kept.install_to = text,
             Place::Game | Place::Cache | Place::Data => {
                 let mut to = [PathBuf::from(a.toml("game_dir")), PathBuf::from(a.toml("cache_dir")), PathBuf::from(a.toml("data_dir"))];
                 to[match place {
@@ -453,8 +522,8 @@ fn pick_exe() {
 
 fn start(step: Step) {
     let Some(shared) = app(|a| a.shared.clone()) else { return };
-    if app(|a| a.ready.project) != Some(true) && !matches!(step, Step::Install(_)) {
-        return tell("Não achei a pasta do projeto. Escolha em Pastas.");
+    if app(|a| a.ready.project) != Some(true) && !matches!(step, Step::Install(_) | Step::Setup) {
+        return tell("Não achei a pasta do projeto. Instale em Início, ou escolha a pasta em Pastas.");
     }
     if shared.busy.swap(true, SeqCst) {
         return;
@@ -467,7 +536,8 @@ fn start(step: Step) {
     *lock(&shared.task) = Some((step.name().into(), Instant::now(), true));
     let ctx = app(|a| {
         a.refresh();
-        if step != Step::Play {
+        // (What runs is followed on the main page too.)
+        if a.page != ui::HOME && step != Step::Play {
             a.page = ui::LOG;
             a.scroll[ui::LOG] = 0.0;
         }
@@ -478,8 +548,11 @@ fn start(step: Step) {
     std::thread::spawn(move || {
         let mut w = Worker { ctx, shared: shared.clone(), done: Done::default() };
         w.step(step);
-        if matches!(step, Step::All | Step::Check | Step::Install(Part::Rust | Part::Msvc)) {
+        if matches!(step, Step::All | Step::Check | Step::Tools | Step::Install(Part::Rust | Part::Msvc)) {
             shared.look();
+        }
+        if step == Step::Tools {
+            shared.look_news(&w.ctx.root, &w.ctx.card);
         }
         *lock(&DONE) = Some(w.done);
         *lock(&shared.task) = None;
@@ -563,6 +636,25 @@ fn act(what: Act) {
             open(&dir);
         }
         Act::Open(what) => open(Path::new(what)),
+        Act::Web(url) => {
+            if url.starts_with("https://") && !url.contains(['"', ' ']) {
+                open(Path::new(&url));
+            }
+        }
+        Act::Look => look_news(),
+        Act::AutoWarm => drop(app(|a| {
+            a.kept.auto_warm = if a.kept.auto_warm == "0" { "1".into() } else { "0".into() };
+            a.keep();
+            a.refresh();
+            a.redraw();
+        })),
+    }
+}
+
+/// What is new on the internet, on a thread of its own.
+fn look_news() {
+    if let Some((shared, root, card)) = app(|a| (a.shared.clone(), a.root.clone(), a.card.clone())) {
+        std::thread::spawn(move || shared.look_news(&root, &card));
     }
 }
 
@@ -686,7 +778,7 @@ fn key(vk: u16) {
         VK_TAB => act(Act::Page((now.1 + 1) % ui::PAGES)),
         VK_PRIOR => scroll(-300.0),
         VK_NEXT => scroll(300.0),
-        0x31..=0x36 => act(Act::Page(usize::from(vk - 0x31))),
+        0x31..=0x37 => act(Act::Page(usize::from(vk - 0x31))),
         _ => {}
     }
 }
@@ -809,8 +901,13 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             0
         }
         WM_NEWS => {
-            if let Some(done) = lock(&DONE).take() {
+            if let Some(mut done) = lock(&DONE).take() {
+                let relaunch = done.relaunch.take();
                 app(|a| {
+                    if let Some(root) = done.root.take() {
+                        a.kept.root = root.display().to_string();
+                        a.root = root;
+                    }
                     if let Some(dir) = done.sdk {
                         a.kept.streamline = dir.display().to_string();
                     }
@@ -824,6 +921,21 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                     a.keep();
                     a.refresh();
                 });
+                // The launcher just installed or updated opens, and this one ends.
+                if let Some((exe, args)) = relaunch {
+                    if pc::testing() && pc::sha256(&exe).ok() != pc::own_sha() {
+                        app(|a| a.shared.say(Kind::Dim, format!("(teste) {} é outro launcher: não reabri.", exe.display())));
+                        return 0;
+                    }
+                    match std::process::Command::new(&exe).args(&args).spawn() {
+                        // SAFETY: the window is this thread's.
+                        Ok(_) => unsafe {
+                            DestroyWindow(hwnd);
+                        },
+                        Err(e) => tell(&format!("Não consegui abrir {}: {e}\n\nAbra por ele mesmo.", exe.display())),
+                    }
+                    return 0;
+                }
             }
             app(|a| a.redraw());
             0
@@ -860,6 +972,78 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     }
 }
 
+/// A yes or no before any window.
+fn ask_alone(text: &str) -> bool {
+    if pc::testing() {
+        return true;
+    }
+    // SAFETY: both texts end in zero.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), pc::wide(text).as_ptr(), pc::wide("WelcomeToVice").as_ptr(), MB_YESNO | MB_ICONQUESTION)
+            == IDYES
+    }
+}
+
+fn tell_alone(text: &str) {
+    if pc::testing() {
+        update::note(&std::env::temp_dir(), &format!("(teste) {}", text.replace('\n', " ")));
+        return;
+    }
+    // SAFETY: both texts end in zero.
+    unsafe { MessageBoxW(std::ptr::null_mut(), pc::wide(text).as_ptr(), pc::wide("WelcomeToVice").as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
+/// `--desinstalar` (Windows' list of programs): what goes and what stays, then a copy of this program out of the
+/// folder does it, since a program that runs cannot be deleted.
+fn ask_uninstall(root: Option<&Path>, state: &Path) {
+    let Some(root) = root.filter(|r| update::installed(r).is_some()) else {
+        return tell_alone("Esta pasta não foi instalada pelo launcher: não há o que desinstalar daqui.");
+    };
+    let text = format!(
+        "Desinstalar o WelcomeToVice de {}?\n\nSaem: o código do projeto, o programa compilado (pasta target), o \
+         launcher, os atalhos e a entrada em Aplicativos.\n\nFicam: a sua cópia do jogo, os saves, o cache de shaders e \
+         pipelines, os seus ajustes ({}) e qualquer arquivo seu na pasta (como o victory.toml).",
+        root.display(),
+        state.display()
+    );
+    if !ask_alone(&text) {
+        return;
+    }
+    let copy = std::env::temp_dir().join(format!("wtv-desinstalar-{}.exe", std::process::id()));
+    let started = std::env::current_exe()
+        .and_then(|me| std::fs::copy(me, &copy))
+        .and_then(|_| std::process::Command::new(&copy).arg("--apagar").arg(root).spawn());
+    if let Err(e) = started {
+        tell_alone(&format!("Não consegui desinstalar: {e}"));
+    }
+}
+
+/// `--apagar <folder>`: the work of [`ask_uninstall`], from the copy; then the copy goes too.
+fn erase_installation(root: &Path, state: &Path) {
+    let result = update::uninstall(root);
+    if result.is_ok() {
+        update::remove_shortcuts();
+        update::unregister();
+        update::note(state, &format!("desinstalado de {}", root.display()));
+    }
+    match result {
+        Ok(true) => tell_alone("WelcomeToVice desinstalado."),
+        Ok(false) => tell_alone(&format!(
+            "WelcomeToVice desinstalado.\n\nFicaram em {} arquivos que não vieram com ele (os seus, como o victory.toml).",
+            root.display()
+        )),
+        Err(e) => tell_alone(&format!("Não desinstalei: {e}")),
+    }
+    if let Some(me) = std::env::current_exe().ok().filter(|me| me.starts_with(std::env::temp_dir())) {
+        use std::os::windows::process::CommandExt;
+        let line = format!("/C ping -n 3 127.0.0.1 >NUL & del /F /Q \"{}\"", me.display());
+        let _ = std::process::Command::new(pc::system("cmd.exe"))
+            .raw_arg(line)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 /// The folder with `.victory-root`, from `from` upwards.
 fn find_root(from: &Path) -> Option<PathBuf> {
     from.ancestors().find(|p| p.join(".victory-root").is_file()).map(Path::to_path_buf)
@@ -871,18 +1055,49 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let mut root = None;
     let mut quiet = false;
+    let (mut installed, mut updated, mut uninstall, mut erase) = (false, None, false, None);
     while let Some(a) = args.next() {
         if a == "--raiz" {
             root = args.next().map(PathBuf::from);
         } else if a == "--sem-foco" {
             quiet = true;
+        } else if a == "--instalado" {
+            installed = true;
+        } else if a == "--atualizado" {
+            updated = Some(args.next().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default());
+        } else if a == "--desinstalar" {
+            uninstall = true;
+        } else if a == "--apagar" {
+            erase = args.next().map(PathBuf::from);
         }
     }
+    if pc::testing() {
+        let _ = pc::own_sha();
+    }
+    if let Some(dir) = erase {
+        return erase_installation(&dir, &state_dir);
+    }
+    let own = std::env::current_exe().ok().and_then(|e| find_root(&e));
+    if uninstall {
+        return ask_uninstall(own.as_deref(), &state_dir);
+    }
     let root = root
-        .or_else(|| std::env::current_exe().ok().and_then(|e| find_root(&e)))
+        .or(own)
         .or_else(|| Some(PathBuf::from(&kept.root)).filter(|p| p.join(".victory-root").is_file()))
         .or_else(|| std::env::current_dir().ok().and_then(|d| find_root(&d)))
         .unwrap_or_default();
+    // The launcher an update replaced goes once it has closed.
+    let old = root.join("WelcomeToVice.exe.velho");
+    if old.is_file() {
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if std::fs::remove_file(&old).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    }
     // SAFETY: the window, its class and its messages are all this thread's.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -900,7 +1115,7 @@ fn main() {
         RegisterClassW(&c);
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (w, h) = ((1080.0 * scale) as i32, (720.0 * scale) as i32);
-        let x = (GetSystemMetrics(SM_CXSCREEN) - w).max(0) / 2;
+        let x = if pc::testing() { -4000 } else { (GetSystemMetrics(SM_CXSCREEN) - w).max(0) / 2 };
         let y = (GetSystemMetrics(SM_CYSCREEN) - h).max(0) / 2;
         let title = pc::wide("WelcomeToVice");
         let hwnd = CreateWindowExW(
@@ -941,17 +1156,35 @@ fn main() {
             edit: None,
             shared,
             fonts: ui::Fonts::new(scale),
+            version: String::new(),
+            git: false,
+            history: Vec::new(),
+            dlss: String::new(),
         };
         a.refresh();
         let shared = a.shared.clone();
         std::thread::spawn(move || shared.look());
-        if !a.ready.configured {
-            a.page = ui::FOLDERS;
+        // (The main page unless the folders are still to be said; out of a project, the installer.)
+        a.page = if a.ready.project && !a.ready.configured { ui::FOLDERS } else { ui::HOME };
+        if installed {
+            a.shared.say(Kind::Good, format!("WelcomeToVice instalado em {}.", a.root.display()));
+            a.shared.say(Kind::Plain, "Agora diga onde está a sua cópia do jogo (Pastas) e use Preparar tudo.");
+        }
+        // (Not in a test: it would build the whole engine while the player plays.)
+        let build = updated.is_some() && a.ready.project && !pc::testing();
+        if let Some(from) = &updated {
+            a.page = ui::HOME;
+            let now = if a.version.is_empty() { "a versão nova".to_owned() } else { a.version.clone() };
+            a.shared.say(Kind::Good, format!("Atualizado: {from} → {now}. Compilando o programa da versão nova."));
         }
         APP.with(|slot| *slot.borrow_mut() = Some(a));
+        look_news();
         ui::dark_title(hwnd);
-        ShowWindow(hwnd, if quiet { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
+        ShowWindow(hwnd, if quiet || pc::testing() { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL });
         SetTimer(hwnd, 1, 1000, None);
+        if build {
+            start(Step::Build);
+        }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
             let editing = app(|a| a.edit.as_ref().is_some_and(|e| e.0 == m.hwnd)) == Some(true);

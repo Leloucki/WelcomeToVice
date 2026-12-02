@@ -15,7 +15,7 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{pc, settings};
+use crate::{pc, settings, update};
 
 /// NVIDIA's SDK, from NVIDIA's own release: the one version `streamline.rs` knows the structures of.
 const SDK_FROM: &str = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
@@ -73,7 +73,20 @@ pub struct Shared {
     job: AtomicIsize,
     /// Whether Rust and the MSVC tools are there (none: not looked yet).
     pub tools: Mutex<Option<(bool, bool)>>,
+    /// What is new on the internet: versions, the driver, the tools.
+    pub news: Mutex<News>,
     pub window: AtomicIsize,
+}
+
+/// What [`Shared::look_news`] found (none: not looked yet).
+#[derive(Clone, Default)]
+pub struct News {
+    pub looking: bool,
+    pub releases: Option<Result<Vec<update::Release>, String>>,
+    pub driver: Option<Result<update::Driver, String>>,
+    /// The project's Rust and whether rustup has it (none: no rustup); the Build Tools' version.
+    pub rust: Option<(String, Option<bool>)>,
+    pub msvc: Option<String>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -112,8 +125,36 @@ impl Shared {
         *lock(&self.tools) = Some(found);
         self.news();
     }
+    /// The project's versions on GitHub, the card's newest driver, the tools (on a thread: it asks the internet).
+    pub fn look_news(&self, root: &Path, card: &pc::Card) {
+        {
+            let mut n = lock(&self.news);
+            if n.looking {
+                return;
+            }
+            n.looking = true;
+        }
+        self.news();
+        let releases = update::releases();
+        lock(&self.news).releases = Some(releases);
+        self.news();
+        let driver = (card.nvidia && !card.name.is_empty()).then(|| update::nvidia_latest(&card.name));
+        let rust = update::toolchain(root).map(|ch| {
+            let there = update::has_toolchain(&ch);
+            (ch, there)
+        });
+        let msvc = update::msvc_version();
+        let mut n = lock(&self.news);
+        (n.driver, n.rust, n.msvc, n.looking) = (driver, rust, msvc, false);
+        drop(n);
+        self.news();
+    }
     /// A yes or no of the player's, from any thread.
     pub fn ask(&self, text: &str) -> bool {
+        if pc::testing() {
+            self.say(Kind::Dim, format!("(teste) pergunta respondida com não: {}", text.replace('\n', " ")));
+            return false;
+        }
         // SAFETY: both texts end in zero.
         unsafe {
             MessageBoxW(
@@ -138,6 +179,9 @@ pub struct Ctx {
     pub exe: PathBuf,
     pub console: String,
     pub changes: PathBuf,
+    /// Where the settings are read from, and whether the player chose that file.
+    pub base_file: PathBuf,
+    pub own_base: bool,
     /// The settings, the player's changes and where Streamline is, which `all` is made of.
     pub base: Vec<settings::Setting>,
     pub over: BTreeMap<String, String>,
@@ -145,6 +189,10 @@ pub struct Ctx {
     pub all: BTreeMap<String, String>,
     pub shaders_done: Vec<String>,
     pub warmed: String,
+    /// Where a new installation goes.
+    pub install_to: PathBuf,
+    /// Whether the pipelines of a game just played are made as soon as it closes.
+    pub auto_warm: bool,
 }
 
 /// The engine's program.
@@ -155,6 +203,13 @@ impl Ctx {
     pub fn victory(&self) -> PathBuf {
         let of = |name: &str| self.root.join(r"target\diag").join(name);
         GAME.iter().map(|n| of(n)).find(|p| p.is_file()).unwrap_or_else(|| of(GAME[0]))
+    }
+    /// Whether the engine is built from the code there now: not if an update came after it.
+    pub fn engine_current(&self) -> bool {
+        let exe = self.victory();
+        let mark = self.root.join(update::MARK);
+        let when = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        exe.is_file() && (!mark.is_file() || when(&exe) >= when(&mark))
     }
     pub fn settle(&mut self) {
         self.all = settings::effective(&self.base, &self.over, self.card.nvidia, self.sdk.as_deref());
@@ -167,6 +222,23 @@ impl Ctx {
     }
     pub fn configured(&self) -> bool {
         !self.game.as_os_str().is_empty() && self.game.is_dir() && self.exe.is_file()
+    }
+    /// Why the title cannot be given its settings, if it cannot: without them it goes without DLSS and the
+    /// project's fixes (a player who put a new launcher into a folder of the project from before its settings
+    /// file, 01/12, lost the title after half a minute).
+    pub fn settings_missing(&self) -> Option<String> {
+        if !self.base.is_empty() {
+            return None;
+        }
+        Some(if self.own_base {
+            format!("O arquivo de ajustes escolhido em Pastas não tem nenhum ajuste: {}.", self.base_file.display())
+        } else {
+            format!(
+                "Faltam os ajustes do projeto ({}): esta pasta do projeto é antiga ou está incompleta. \
+                 Baixe o projeto de novo (Code > Download ZIP) e ponha o launcher nela.",
+                self.base_file.display()
+            )
+        })
     }
     fn when(path: &Path) -> u128 {
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -233,6 +305,12 @@ pub enum Step {
     /// `--used`, `--near`, or every one.
     Pipelines(&'static str),
     Play,
+    /// The project into a new folder, with the launcher.
+    Setup,
+    /// The project to its newest version.
+    Update,
+    /// The tools to their newest.
+    Tools,
 }
 
 impl Step {
@@ -247,6 +325,9 @@ impl Step {
             Step::Shaders => "Preparar os shaders",
             Step::Pipelines(_) => "Preparar as pipelines",
             Step::Play => "Jogar",
+            Step::Setup => "Instalar o WelcomeToVice",
+            Step::Update => "Atualizar o projeto",
+            Step::Tools => "Atualizar as ferramentas",
         }
     }
 }
@@ -257,6 +338,10 @@ pub struct Done {
     pub sdk: Option<PathBuf>,
     pub shaders: Option<String>,
     pub warmed: Option<String>,
+    /// The project's folder, newly installed.
+    pub root: Option<PathBuf>,
+    /// The launcher to open in place of this one, and what it is told.
+    pub relaunch: Option<(PathBuf, Vec<String>)>,
 }
 
 pub struct Worker {
@@ -266,10 +351,10 @@ pub struct Worker {
 }
 
 impl Worker {
-    fn say(&self, kind: Kind, text: impl Into<String>) {
+    pub(crate) fn say(&self, kind: Kind, text: impl Into<String>) {
         self.shared.say(kind, text);
     }
-    fn bad(&self, text: impl Into<String>) -> bool {
+    pub(crate) fn bad(&self, text: impl Into<String>) -> bool {
         self.say(Kind::Bad, text);
         false
     }
@@ -290,6 +375,9 @@ impl Worker {
             Step::Shaders => self.shaders(),
             Step::Pipelines(mode) => self.pipelines(mode),
             Step::Play => self.play(),
+            Step::Setup => self.setup(),
+            Step::Update => self.update(),
+            Step::Tools => self.tools(),
         }
     }
 
@@ -465,6 +553,9 @@ impl Worker {
     /// Whether the folders are there; says what is not.
     fn ready(&self) -> bool {
         let c = &self.ctx;
+        if let Some(why) = c.settings_missing() {
+            return self.bad(why);
+        }
         if c.game.as_os_str().is_empty() || !c.game.is_dir() {
             return self.bad("Falta dizer onde está a sua cópia do jogo (Pastas).");
         }
@@ -479,6 +570,9 @@ impl Worker {
         true
     }
     fn built(&self) -> bool {
+        if self.ctx.victory().is_file() && !self.ctx.engine_current() {
+            return self.bad("O projeto foi atualizado: falta compilar o programa de novo (Preparar).");
+        }
         self.ctx.victory().is_file() || self.bad("Falta compilar o programa.")
     }
     fn free(&self) -> bool {
@@ -575,19 +669,228 @@ impl Worker {
             ),
             Err(e) => return self.bad(format!("O jogo não abriu: {e}")),
         }
-        if pc::running(&GAME).is_empty()
-            && self.ctx.known()
-            && !self.ctx.warm_ready()
-            && self.shared.ask("Preparar agora as pipelines desta partida?\n\nEvita engasgos na próxima.")
-        {
-            return self.step(Step::Pipelines("--used"));
+        if pc::running(&GAME).is_empty() && self.ctx.known() && !self.ctx.warm_ready() {
+            if self.ctx.auto_warm {
+                self.say(Kind::Plain, "Preparando as pipelines novas desta partida (dá para parar: continua da próxima vez).");
+                return self.step(Step::Pipelines("--used"));
+            }
+            self.say(Kind::Warn, "Há pipelines novas desta partida: prepare em Preparar para evitar engasgos.");
+        }
+        true
+    }
+
+    /// The newest version on GitHub.
+    fn latest(&self) -> Option<update::Release> {
+        self.say(Kind::Plain, format!("Procurando a versão mais nova em github.com/{}...", update::REPO));
+        let found = update::releases();
+        lock(&self.shared.news).releases = Some(found.clone());
+        match found {
+            Ok(all) => match update::latest(&all) {
+                Some(r) => Some(update::with_asset(r.clone())),
+                None => {
+                    self.bad("Ainda não há nenhuma versão publicada.");
+                    None
+                }
+            },
+            Err(e) => {
+                self.bad(format!("Não consegui ver as versões no GitHub: {e}."));
+                None
+            }
+        }
+    }
+
+    /// The code of `tag`, from GitHub, in a folder of its own (only the project's code: nothing of the title).
+    fn source(&self, tag: &str) -> Option<PathBuf> {
+        let dir = self.ctx.state_dir.join("baixando");
+        let (zip, out) = (dir.join(format!("{tag}.zip")), dir.join(tag));
+        let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_dir_all(&out);
+        if let Err(e) = std::fs::create_dir_all(&out) {
+            self.bad(format!("Não consegui criar {}: {e}.", out.display()));
+            return None;
+        }
+        self.say(Kind::Plain, format!("Baixando o código da versão {tag}..."));
+        let (to, from) = (zip.display().to_string(), update::source_url(tag));
+        let args = ["-fL", "--proto", "=https", "-sS", "--retry", "3", "-o", &to, &from];
+        if !self.run(&pc::system("curl.exe"), &args, &BTreeMap::new()) {
+            self.bad("Não baixou. Veja a internet e tente de novo.");
+            return None;
+        }
+        let (zip_text, out_text) = (zip.display().to_string(), out.display().to_string());
+        let args = ["-xf", &zip_text, "-C", &out_text, "--strip-components", "1"];
+        let fine = self.run(&pc::system("tar.exe"), &args, &BTreeMap::new());
+        let _ = std::fs::remove_file(&zip);
+        if !fine || !out.join(".victory-root").is_file() || !out.join("Cargo.toml").is_file() {
+            self.bad("O que veio não é o projeto inteiro. Nada foi mudado.");
+            let _ = std::fs::remove_dir_all(&out);
+            return None;
+        }
+        Some(out)
+    }
+
+    /// The project into the folder chosen, with this launcher, shortcuts and an entry in Windows' list of programs.
+    fn setup(&mut self) -> bool {
+        let to = self.ctx.install_to.clone();
+        if let Some(why) = update::cannot_install(&to) {
+            return self.bad(why);
+        }
+        if let Some(free) = pc::free_gb(&to).filter(|f| *f < 15.0) {
+            self.say(Kind::Warn, format!("Só {free:.0} GB livres nesse disco: o programa compilado ocupa uns 10 GB."));
+        }
+        let Some(rel) = self.latest() else { return false };
+        let Some(new) = self.source(&rel.tag) else { return false };
+        let files = update::list_files(&new);
+        if let Err(e) = update::put_tree(&new, &to) {
+            return self.bad(format!("Não consegui pôr os arquivos em {}: {e}.", to.display()));
+        }
+        let exe = to.join(update::EXE);
+        let copied = std::env::current_exe().and_then(|me| std::fs::copy(me, &exe));
+        if let Err(e) = copied {
+            return self.bad(format!("Não consegui pôr o launcher em {}: {e}.", exe.display()));
+        }
+        if let Err(e) = update::write_installed(&to, &rel.tag, &files) {
+            return self.bad(format!("Não consegui anotar a versão: {e}."));
+        }
+        match update::shortcuts(&exe) {
+            Ok(()) => self.say(Kind::Good, "Atalhos na Área de Trabalho e no Menu Iniciar."),
+            Err(e) => self.say(Kind::Warn, format!("Sem atalhos ({e}): abra por {}.", exe.display())),
+        }
+        update::register(&to, &rel.tag);
+        update::note(&self.ctx.state_dir, &format!("instalada a versão {} em {}", rel.tag, to.display()));
+        self.say(Kind::Good, format!("Instalado em {}. O launcher abre de lá agora.", to.display()));
+        self.done.root = Some(to);
+        self.done.relaunch = Some((exe, vec!["--instalado".into()]));
+        true
+    }
+
+    /// The project to the newest version: only the files that came with the one here change; what is changed or
+    /// taken away is copied aside first; then the launcher itself, if the version has a new one, and it opens again.
+    fn update(&mut self) -> bool {
+        let root = self.ctx.root.clone();
+        if root.join(".git").exists() {
+            return self.bad("Esta pasta é um clone do git: atualize com git pull.");
+        }
+        if !self.free() {
+            return false;
+        }
+        let Some(rel) = self.latest() else { return false };
+        let before = update::installed(&root);
+        let old = before.as_ref().map_or_else(|| "sem versão".to_owned(), |i| i.tag.clone());
+        if before.as_ref().is_some_and(|i| !update::newer(&rel.tag, &i.tag)) {
+            self.say(Kind::Good, format!("Já está na versão mais nova ({old})."));
+            return true;
+        }
+        if before.is_none() {
+            self.say(Kind::Warn, "Esta pasta não diz a versão (foi baixada à mão): nada dela é apagado, só trocado.");
+        }
+        let Some(new) = self.source(&rel.tag) else { return false };
+        let keep = self.ctx.state_dir.join("atualizacoes").join(format!("antes_{}_{}", old.replace(' ', "-"), pc::stamp()));
+        let applied = update::apply(&new, &root, before.as_ref().map(|i| i.files.as_slice()), &keep, &rel.tag);
+        let _ = std::fs::remove_dir_all(&new);
+        let done = match applied {
+            Ok(d) => d,
+            Err(e) => {
+                return self.bad(format!(
+                    "A atualização parou no meio: {e}. O que já tinha mudado está guardado em {}; tente de novo.",
+                    keep.display()
+                ));
+            }
+        };
+        let kept = if done.kept > 0 { format!("; o de antes ficou em {}", keep.display()) } else { String::new() };
+        self.say(Kind::Good, format!("{old} → {}: {} arquivos novos ou trocados, {} retirados{kept}.", rel.tag, done.changed, done.removed));
+        update::register(&root, &rel.tag);
+        update::note(&self.ctx.state_dir, &format!("{old} → {}: {} arquivos trocados, {} retirados", rel.tag, done.changed, done.removed));
+        self.new_launcher(&rel, &root);
+        let exe = root.join(update::EXE);
+        let exe = if exe.is_file() { exe } else { std::env::current_exe().unwrap_or(exe) };
+        self.say(Kind::Good, "Atualizado. O launcher abre de novo e compila o programa.");
+        self.done.relaunch = Some((exe, vec!["--atualizado".into(), old]));
+        true
+    }
+
+    /// The version's launcher into the folder, if it is another and GitHub vouches for it (SHA-256).
+    fn new_launcher(&self, rel: &update::Release, root: &Path) {
+        let Some(asset) = &rel.launcher else {
+            self.say(Kind::Dim, "Esta versão não traz launcher novo.");
+            return;
+        };
+        if asset.sha256.len() != 64 {
+            self.say(Kind::Warn, "O GitHub não deu a soma do launcher novo: fica o de agora.");
+            return;
+        }
+        let target = root.join(update::EXE);
+        if pc::sha256(&target).ok().as_deref() == Some(asset.sha256.as_str()) {
+            self.say(Kind::Dim, "O launcher já é o desta versão.");
+            return;
+        }
+        let new = root.join("WelcomeToVice.exe.novo");
+        let _ = std::fs::remove_file(&new);
+        let to = new.display().to_string();
+        let args = ["-fL", "--proto", "=https", "-sS", "--retry", "3", "-o", &to, &asset.url];
+        let seen = (asset.size > 0).then_some((new.as_path(), asset.size));
+        if !self.run_seen(&pc::system("curl.exe"), &args, &BTreeMap::new(), seen) {
+            let _ = std::fs::remove_file(&new);
+            self.say(Kind::Warn, "O launcher novo não baixou: fica o de agora.");
+            return;
+        }
+        if pc::sha256(&new).ok().as_deref() != Some(asset.sha256.as_str()) {
+            let _ = std::fs::remove_file(&new);
+            self.say(Kind::Warn, "O launcher baixado não é o que o GitHub diz: foi apagado, fica o de agora.");
+            return;
+        }
+        // (A program that runs can be renamed, not deleted: the old one goes when the new opens.)
+        let old = root.join("WelcomeToVice.exe.velho");
+        let _ = std::fs::remove_file(&old);
+        if target.is_file() && std::fs::rename(&target, &old).is_err() {
+            let _ = std::fs::remove_file(&new);
+            self.say(Kind::Warn, "Não consegui trocar o launcher: fica o de agora.");
+            return;
+        }
+        if std::fs::rename(&new, &target).is_err() {
+            let _ = std::fs::rename(&old, &target);
+            self.say(Kind::Warn, "Não consegui trocar o launcher: fica o de agora.");
+            return;
+        }
+        self.say(Kind::Good, "Launcher novo no lugar (SHA-256 confere).");
+    }
+
+    /// Rust (the version the project asks for) and the Build Tools to their newest, once the player said yes.
+    fn tools(&mut self) -> bool {
+        if !self.free() {
+            return false;
+        }
+        let Some(rustup) = pc::which("rustup") else { return self.rust() };
+        let fine = self.run(&rustup, &["update"], &BTreeMap::new());
+        if let Some(ch) = update::toolchain(&self.ctx.root) {
+            let args = ["toolchain", "install", ch.as_str(), "--profile", "minimal", "-c", "rustfmt", "-c", "clippy"];
+            if !self.run(&rustup, &args, &BTreeMap::new()) {
+                return self.bad(format!("O Rust {ch}, o do projeto, não instalou; a causa está nas linhas acima."));
+            }
+            self.say(Kind::Good, format!("Rust {ch} (o do projeto) instalado."));
+        }
+        if !fine {
+            self.say(Kind::Warn, "O rustup update não terminou bem; o Rust do projeto está instalado.");
+        }
+        if pc::msvc() {
+            let asked = "Procurar atualização do Visual Studio Build Tools pelo winget?\n\nAbre uma janela do winget; se houver, \
+                         ele atualiza (pode levar uns minutos).";
+            if self.install(asked, &["upgrade", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e"]) {
+                self.say(Kind::Good, "Build Tools atualizado.");
+            } else {
+                self.say(Kind::Dim, "Build Tools: sem atualização, ou não foi pedida.");
+            }
+        } else {
+            self.msvc();
         }
         true
     }
 
     fn command(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>) -> Command {
         let mut c = Command::new(program);
-        c.args(args).current_dir(&self.ctx.root).env("PATH", pc::search_path()).env("CARGO_TERM_COLOR", "never");
+        c.args(args).env("PATH", pc::search_path()).env("CARGO_TERM_COLOR", "never");
+        if self.ctx.root.is_dir() {
+            c.current_dir(&self.ctx.root);
+        }
         // (Other settings left over in the environment go; where files are is victory.toml's.)
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("VICTORY_") {
@@ -599,12 +902,12 @@ impl Worker {
     }
 
     /// Runs a tool to its end, its lines into the log; whether it ended well.
-    fn run(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>) -> bool {
+    pub(crate) fn run(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>) -> bool {
         self.run_seen(program, args, all, None)
     }
 
     /// [`Self::run`], how far it is being the size of a file it writes.
-    fn run_seen(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>, file: Option<(&Path, u64)>) -> bool {
+    pub(crate) fn run_seen(&self, program: &Path, args: &[&str], all: &BTreeMap<String, String>, file: Option<(&Path, u64)>) -> bool {
         let shown = program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.say(Kind::Dim, format!("> {shown} {}", args.join(" ")));
         let began = Instant::now();
@@ -728,5 +1031,16 @@ mod tests {
         assert!(inside(Path::new(r"C:\a\Repo\cache"), Path::new(r"c:\a\repo")));
         assert!(inside(Path::new(r"C:\a\repo"), Path::new(r"C:\a\repo\")));
         assert!(!inside(Path::new(r"C:\a\repo-cache"), Path::new(r"C:\a\repo")));
+    }
+
+    /// A folder of the project from before its settings file starts nothing (01/12: the title went without DLSS).
+    #[test]
+    fn without_settings_nothing_starts() {
+        let mut c = Ctx { base_file: PathBuf::from(r"C:\p\scripts\ajustes.cmd"), ..Ctx::default() };
+        assert!(c.settings_missing().is_some_and(|w| w.contains("Baixe o projeto de novo")));
+        c.own_base = true;
+        assert!(c.settings_missing().is_some_and(|w| w.contains("escolhido em Pastas")));
+        c.base = settings::parse("rem DLSS ~ 0;1 ~ -\r\nset VICTORY_DLSS=1\r\n");
+        assert_eq!(c.settings_missing(), None);
     }
 }

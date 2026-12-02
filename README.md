@@ -57,6 +57,9 @@ desligada por padrão, é hoje o único jeito de ver perto disso na tela.
   luz, distância de detalhe, texturas, efeitos, cores, overlay, perfis e
   teleporte.
 - **Ajustes de memória** para 16 GB de RAM e 12 GB de VRAM.
+- **Launcher com instalador**: instala o projeto, confere o PC, prepara shaders e
+  pipelines, atualiza o projeto mantendo o que é seu e avisa quando sai um driver
+  novo para a placa.
 
 ## O que ainda falta
 
@@ -75,25 +78,37 @@ launcher confere e prepara.
 
 ```mermaid
 flowchart LR
-    A["Baixar"] --> B["Escolher<br/>as pastas"]
+    A["Instalador"] --> B["Escolher<br/>as pastas"]
     B --> C["Instalar<br/>o que falta"]
     C --> D["Preparar tudo"]
     D --> E["Primeira partida"]
     E --> F["Jogar"]
 ```
 
-### 1. Baixe o projeto e o launcher
+### 1. Instale
 
-1. Nesta página, **Code > Download ZIP**. Extraia numa pasta curta, como
-   `C:\WelcomeToVice`.
-2. Baixe o `WelcomeToVice.exe` em
-   [Releases](https://github.com/oliedevofc/WelcomeToVice/releases/latest) e
-   coloque nessa mesma pasta.
-3. Abra o `WelcomeToVice.exe` normalmente, não como administrador.
+1. Baixe o `WelcomeToVice-Instalador.exe` em
+   [Releases](https://github.com/oliedevofc/WelcomeToVice/releases/latest).
+2. Abra o arquivo normalmente, não como administrador.
+3. Confira a pasta (a padrão é `C:\WelcomeToVice`) e clique em **Instalar**.
 
-O `.exe` não é assinado, e o Windows pode avisar. Se preferir gerar o seu, abra o
-`WelcomeToVice.cmd`: ele compila o launcher a partir do código (precisa do Rust) e
-já o abre.
+O instalador baixa deste repositório só o código do projeto, na versão da
+Release, e não baixa nada do jogo. Ele põe o launcher junto, cria atalhos na
+Área de Trabalho e no Menu Iniciar e coloca o WelcomeToVice em **Configurações >
+Aplicativos**, de onde você pode desinstalar. Quando termina, o launcher reabre
+sozinho, já na pasta instalada.
+
+O `.exe` não é assinado, e o Windows pode avisar. A soma SHA-256 dele está nas
+notas de cada Release, e o launcher confere essa soma quando se atualiza.
+
+Também dá para instalar de outros jeitos:
+
+- **Code > Download ZIP**: extraia, abra o instalador e clique em **Já tenho a
+  pasta**.
+- **`git clone`**: a pasta passa a se atualizar pelo `git pull`, e não pelo
+  launcher.
+- **`WelcomeToVice.cmd`**: compila o launcher a partir do código e o abre.
+  Precisa do Rust.
 
 ### 2. Escolha as pastas
 
@@ -101,30 +116,31 @@ Na página **Pastas**:
 
 | Pasta | O que escolher |
 |---|---|
-| Projeto | A pasta que você extraiu. O launcher costuma achar sozinho |
+| Projeto | A pasta onde você instalou. O launcher já vem apontando para ela |
 | Jogo | A sua cópia, tirada do seu console. Se houver mais de um executável, escolha o do jogo no botão ao lado |
 | Cache | Shaders e pipelines. Disco rápido, 30 GB ou mais |
 | Saves | Saves, configurações do jogo e o `crashes.log` |
 | Streamline | Para o DLSS. A página **Instalar** preenche sozinha |
 | Ajustes e Mudanças | Pode deixar como estão |
 
-Jogo, Cache e Saves têm de ficar **fora** da pasta do projeto.
+As pastas Jogo, Cache e Saves têm de ficar **fora** da pasta do projeto.
 
 ### 3. Instale o que falta
 
-Na página **Instalar**, veja o que aparece como "falta" ou "não instalado" e clique
-em **Instalar**:
+Na página **Instalar**, procure o que aparece como "falta" ou "não instalado" e
+clique em **Instalar**:
 
 | Item | De onde vem |
 |---|---|
 | Rust | winget (Rustlang.Rustup) |
 | Ferramentas MSVC | winget (Visual Studio Build Tools, alguns GB) |
 | DLSS | O SDK Streamline 2.14.16, do GitHub da própria NVIDIA (263 MB). O launcher confere o arquivo antes de usar. Só para placas NVIDIA |
-| Driver da placa | Abre o site do fabricante |
+| Driver da placa | Placas NVIDIA: o launcher consulta o site da NVIDIA e avisa se há um driver mais novo para a sua placa. Outras placas: abre o site do fabricante |
 | Arquivo de paginação | Abre a tela do Windows. Somado à RAM, o bom é 56 GB ou mais |
 
-Nada é instalado sem você confirmar. O DLSS é da NVIDIA e tem licença própria, que
-vem junto com ele.
+Nada é instalado sem você confirmar. O DLSS é da NVIDIA e vem com a licença
+própria dele. Para consultar o driver, o launcher só envia à NVIDIA os números
+que identificam a sua placa na lista do próprio site dela.
 
 ### 4. Prepare tudo
 
@@ -137,8 +153,8 @@ Na página **Jogar**, clique em **Preparar tudo**. O launcher faz, nesta ordem:
 | Shaders | Traduz os shaders da sua cópia | Uns 10 minutos |
 | Pipelines | Só a partir da segunda vez, depois de você jogar | Varia |
 
-No fim ele pergunta se abre o jogo. Dá para **Parar** quando quiser, e o que está
-acontecendo aparece na página **Registro**.
+No fim, ele pergunta se pode abrir o jogo. Dá para **Parar** quando quiser, e o que
+está acontecendo aparece na página **Registro**.
 
 ### 5. Faça a primeira partida
 
@@ -146,10 +162,34 @@ Responda **Sim**, ou clique em **Jogar** quando quiser. A primeira partida é le
 tela preta e 1 a 2 FPS por um tempo são normais, porque o programa está anotando as
 pipelines. Jogue alguns minutos e feche o jogo.
 
-O launcher então pergunta se pode preparar as pipelines dessa partida. Responda
-**Sim**: é isso que evita engasgos na próxima.
+Quando você fecha o jogo, o launcher prepara sozinho as pipelines daquela partida,
+e é isso que evita engasgos na próxima. Esse passo se liga e desliga em
+**Preparar > Depois de jogar**, que vem ligado.
 
-### 6. Jogue e ajuste
+### 6. Mantenha em dia
+
+A página **Início** mostra o que há de novo:
+
+| Linha | O que mostra |
+|---|---|
+| Versão | A desta pasta e a última publicada aqui. Quando há uma nova, o botão **Atualizar** se acende |
+| Driver da placa | O seu driver e o mais novo da NVIDIA para a sua placa. **Baixar** abre a página dele |
+| Ferramentas | As versões do Rust e das Build Tools. **Atualizar** usa o rustup e o winget |
+| DLSS | A versão do Streamline e do DLSS, ou **Instalar** se faltar |
+| Novidades | As notas das últimas versões. **Todas** abre a página de Releases |
+| Feito aqui | O histórico do que foi instalado e atualizado neste PC |
+
+Quando você clica em **Atualizar**, o launcher:
+
+- troca só os arquivos do projeto que mudaram e tira os que saíram da versão;
+- não mexe no que é seu: o `victory.toml`, as suas mudanças de ajustes, o
+  programa compilado, o cache, os saves e o jogo;
+- guarda antes uma cópia do que trocou em
+  `%LOCALAPPDATA%\WelcomeToVice\atualizacoes`;
+- troca o próprio launcher, depois de conferir a soma SHA-256 dele, reabre sozinho
+  e compila a versão nova.
+
+### 7. Jogue e ajuste
 
 Daí em diante é só abrir o launcher e clicar em **Jogar**.
 
@@ -160,17 +200,25 @@ Daí em diante é só abrir o launcher e clicar em **Jogar**.
   na próxima vez que abrir o jogo.
 - **Dentro do jogo**, a tecla **F1** abre o menu.
 
-| Quando | O que fazer na página Preparar |
+| Quando | O que fazer |
 |---|---|
-| Atualizou o driver da placa | **Pipelines usadas** |
-| Passou por lugares novos e engasgou | **Pipelines usadas** |
-| Baixou uma versão nova do projeto | **Tudo, na ordem** |
-| "Shaders" voltou a aparecer "a preparar" | **Preparar os shaders** |
+| Atualizou o driver da placa | **Preparar > Pipelines usadas** |
+| Passou por lugares novos e engasgou | Nada, se **Depois de jogar** estiver ligado. Se não estiver, **Preparar > Pipelines usadas** |
+| Atualizou o projeto | O launcher já compila sozinho. Se algo aparecer "a preparar", **Preparar > Tudo, na ordem** |
+| "Shaders" voltou a aparecer "a preparar" | **Preparar > Preparar os shaders** |
 | O jogo fechou sozinho | Veja o `crashes.log` na pasta dos saves e o botão **Pasta dos logs**, na página Registro |
 
-O launcher é novo: se algo falhar, abra uma
+O launcher é novo. Se algo falhar, abra uma
 [issue](https://github.com/oliedevofc/WelcomeToVice/issues) com o texto da página
 Registro, sem arquivos do jogo.
+
+### Como desinstalar
+
+Vá em **Configurações > Aplicativos > WelcomeToVice > Desinstalar**. Saem os
+arquivos que o instalador pôs, o programa compilado, o launcher, os atalhos e a
+entrada no Windows. Fica o que é seu: o `victory.toml`, a sua cópia do jogo, o
+cache, os saves e a pasta `%LOCALAPPDATA%\WelcomeToVice`, que guarda o registro e
+as cópias das atualizações.
 
 <details>
 <summary>Sem o launcher, pelo terminal</summary>
