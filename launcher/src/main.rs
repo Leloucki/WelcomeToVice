@@ -1114,7 +1114,7 @@ fn main() {
         c.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         RegisterClassW(&c);
         let scale = GetDpiForSystem() as f32 / 96.0;
-        let (w, h) = ((1080.0 * scale) as i32, (720.0 * scale) as i32);
+        let (w, h) = ((1180.0 * scale) as i32, (720.0 * scale) as i32);
         let x = if pc::testing() { -4000 } else { (GetSystemMetrics(SM_CXSCREEN) - w).max(0) / 2 };
         let y = (GetSystemMetrics(SM_CYSCREEN) - h).max(0) / 2;
         let title = pc::wide("WelcomeToVice");

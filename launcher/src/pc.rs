@@ -266,8 +266,120 @@ pub fn file_version(path: &Path) -> Option<String> {
     }
 }
 
+/// What the engine takes from the Visual C++ runtime (x64): it does not open without them.
+const VC_ENGINE: [&str; 2] = ["vcruntime140.dll", "vcruntime140_1.dll"];
+/// And what DLSS's `sl.interposer.dll` takes besides. A 32-bit copy of one of these in System32 (from a site of
+/// "DLLs to download") keeps DLSS out with error 193, and the title's world stays black (a tester, 02/12).
+const VC_DLSS: &str = "msvcp140.dll";
+const X64: u16 = 0x8664;
+
+/// What is wrong with the Visual C++ runtime in System32, a line for each library (`dlss`: with what DLSS needs).
+pub fn vc_runtime_faults(dlss: bool) -> Vec<String> {
+    // (A test may give another folder for System32.)
+    let dir = match std::env::var_os("WTV_TESTE_SYSTEM32") {
+        Some(d) if testing() => PathBuf::from(d),
+        _ => system(""),
+    };
+    faults_in(&dir, VC_ENGINE.into_iter().chain(dlss.then_some(VC_DLSS)))
+}
+
+fn faults_in<'a>(dir: &Path, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    names
+        .filter_map(|name| {
+            let path = dir.join(name);
+            let why = match machine(&path) {
+                Some(X64) => return None,
+                Some(0x14c) => "é de 32 bits",
+                Some(_) => "é de outro processador",
+                None if path.is_file() => "não é uma biblioteca válida",
+                None => "não existe",
+            };
+            Some(format!("{name} {why}"))
+        })
+        .collect()
+}
+
+/// The Visual C++ runtime's version (x64) as its installer wrote it (`14.44.35211.00`), if it did.
+pub fn vc_runtime_version() -> Option<String> {
+    [r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64", r"SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"]
+        .iter()
+        .find_map(|key| reg(key, "Version"))
+        .map(|v| v.trim().trim_start_matches('v').to_owned())
+}
+
+/// The processor a program or library is made for, from its header (0x8664 x64, 0x14c 32 bits).
+pub fn machine(path: &Path) -> Option<u16> {
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    if !head.starts_with(b"MZ") {
+        return None;
+    }
+    let pe = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(head.get(pe + 4..pe + 6)?.try_into().ok()?))
+}
+
+/// Whether `file` carries a valid Authenticode signature (no revocation check online).
+pub fn signed(file: &Path) -> bool {
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+    };
+    let name = wide_path(file);
+    let mut info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: name.as_ptr(),
+        hFile: std::ptr::null_mut(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    // SAFETY: plain data; zero is valid for every member left unset.
+    let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    data.cbStruct = size_of::<WINTRUST_DATA>() as u32;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.Anonymous = WINTRUST_DATA_0 { pFile: &mut info };
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: the structures above outlive both calls; no window.
+    let verdict = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: as above, closing what the first call opened.
+    unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    verdict == 0
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_runtime_is_looked_at_library_by_library() {
+        let dir = std::env::temp_dir().join(format!("wtv-vc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pe = |machine: u16| {
+            let mut b = vec![0u8; 0x100];
+            b[..2].copy_from_slice(b"MZ");
+            b[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            b[0x80..0x84].copy_from_slice(b"PE\0\0");
+            b[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+            b
+        };
+        std::fs::write(dir.join("vcruntime140.dll"), pe(0x8664)).unwrap();
+        std::fs::write(dir.join("vcruntime140_1.dll"), b"version https://git-lfs").unwrap();
+        std::fs::write(dir.join("msvcp140.dll"), pe(0x14c)).unwrap();
+        let engine = super::faults_in(&dir, super::VC_ENGINE.into_iter());
+        let all = super::faults_in(&dir, super::VC_ENGINE.into_iter().chain([super::VC_DLSS]));
+        let none = super::faults_in(&dir, ["ucrtbase.dll"].into_iter());
+        let unsigned = super::signed(&dir.join("msvcp140.dll"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(engine, ["vcruntime140_1.dll não é uma biblioteca válida"]);
+        assert_eq!(all, ["vcruntime140_1.dll não é uma biblioteca válida", "msvcp140.dll é de 32 bits"]);
+        assert_eq!(none, ["ucrtbase.dll não existe"]);
+        assert!(!unsigned);
+        assert_eq!(super::machine(&super::system("kernel32.dll")), Some(super::X64));
+    }
+
     #[test]
     fn a_sha256_is_the_known_one() {
         let file = std::env::temp_dir().join(format!("wtv-sha-{}", std::process::id()));
