@@ -143,6 +143,10 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(line) = lost::line(frames) {
+        tracing::info!("{line}");
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
@@ -340,6 +344,17 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// [`Pool::each`] on threads kept for the textures shaders pick by index
+/// (`VICTORY_TEXTURE_THREADS`, 4 with this one; [`crate::draw`] `pass_beside`).
+pub(crate) fn each_texture(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("VICTORY_TEXTURE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize);
+        Pool::new("victory-textures", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
@@ -353,6 +368,11 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
+}
+
+/// [`each_view`] for views picked by index.
+pub(crate) fn each_view_picked(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    each_view(false, count, f);
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.
@@ -624,6 +644,11 @@ unsafe fn piece_at(
         if !differing[(title + from) / PAGE - base] {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        if lost::on() {
+            // SAFETY: as for the merge.
+            unsafe { lost::look(title + from, into.wrapping_add(from), now.add(from), held.add(from), n) };
+        }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
@@ -646,6 +671,11 @@ unsafe fn piece_at(
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
         }
+        #[cfg(feature = "diagnostics")]
+        if lost::on() {
+            // SAFETY: as for the merge.
+            unsafe { lost::landed(title + from, into.wrapping_add(from), n) };
+        }
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
@@ -662,6 +692,12 @@ unsafe fn piece_at(
             }
         }
     });
+    if beside.is_none() && new_pages > 0 {
+        // (Written by now: submissions that were made before look again.)
+        let first = differing.iter().position(|&d| d).unwrap_or(0);
+        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+        crate::watch::touched((base + first) * PAGE, (last + 1 - first) * PAGE);
+    }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the
@@ -678,6 +714,109 @@ unsafe fn piece_at(
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4
+}
+
+/// Diagnostics (`VICTORY_LAND_LOST=1`): what the title wrote where the card did too
+/// since the copy was last looked at: the merge puts the card's over it.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod lost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_LOST").is_some_and(|v| v == "1"))
+    }
+
+    /// Without and with a frame of the title's in the air that it did not wait for:
+    /// pages looked at, dwords the card changed, those the title changed too, pages
+    /// with one.
+    static COUNTS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+
+    /// Pages where both wrote: what they held after our last landing there.
+    static PAGES: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u8>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    /// Of the dwords both wrote: those that held what a landing of ours had put there,
+    /// those that did not (the title's threads), those not known.
+    static WHOSE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// # Safety
+    /// The merge's.
+    pub(crate) unsafe fn landed(title: usize, shown: usize, n: usize) {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(held) = pages.get_mut(&(title & !0xfff)) else {
+            return;
+        };
+        let at = title & 0xfff;
+        if at + n <= held.len() {
+            // SAFETY: a page that is not there fails.
+            let _ = unsafe { crate::safecopy::copy(held.as_mut_ptr().add(at), shown as *const u8, n) };
+        }
+    }
+
+    /// # Safety
+    /// The merge's.
+    pub(crate) unsafe fn look(title: usize, shown: usize, now: *const u8, held: *const u8, n: usize) {
+        let mut there = [0u8; 4096];
+        // SAFETY: `n` is a page at most; a page that is not there fails.
+        if n > 4096 || !unsafe { crate::safecopy::copy(there.as_mut_ptr(), shown as *const u8, n) } {
+            return;
+        }
+        let early = usize::from(crate::fence_wait::ahead());
+        let last = PAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&(title & !0xfff)).cloned();
+        let (mut changed, mut both, mut first, mut ours) = (0u64, 0u64, None, 0u64);
+        let mut at = title.wrapping_neg() % 4;
+        while at + 4 <= n {
+            // SAFETY: inside the page's bytes.
+            let (a, b) = unsafe { (now.add(at).cast::<u32>().read_unaligned(), held.add(at).cast::<u32>().read_unaligned()) };
+            if a != b {
+                changed += 1;
+                let t = u32::from_le_bytes([there[at], there[at + 1], there[at + 2], there[at + 3]]);
+                if t != b && t != a {
+                    both += 1;
+                    first.get_or_insert((at, a, b, t));
+                    let k = (title & 0xfff) + at;
+                    match last.as_ref().and_then(|l| l.get(k..k + 4)) {
+                        Some(l) if l == t.to_le_bytes() => {
+                            ours += 1;
+                            WHOSE[0].fetch_add(1, Relaxed);
+                        }
+                        Some(_) => _ = WHOSE[1].fetch_add(1, Relaxed),
+                        None => _ = WHOSE[2].fetch_add(1, Relaxed),
+                    }
+                }
+            }
+            at += 4;
+        }
+        for (count, n) in COUNTS[early].iter().zip([1, changed, both, u64::from(both > 0)]) {
+            count.fetch_add(n, Relaxed);
+        }
+        if both > 0 {
+            let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            if pages.len() < 256 {
+                pages.entry(title & !0xfff).or_insert_with(|| vec![0; 4096]);
+            }
+        }
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if let Some((at, a, b, t)) = first
+            && SAID.fetch_add(1, Relaxed) < 200
+        {
+            tracing::info!(
+                "landing over the title's own: {:#x} (early {early}): the card {b:#x} -> {a:#x}, the title has {t:#x}; {both} dwords of {changed} in the page, {ours} of them as a landing of ours left them ({})",
+                title + at,
+                if last.is_some() { "seen before" } else { "first time" }
+            );
+        }
+    }
+
+    pub(crate) fn line(frames: f64) -> Option<String> {
+        let v: Vec<[f64; 4]> = COUNTS.iter().map(|c| std::array::from_fn(|i| c[i].swap(0, Relaxed) as f64 / frames)).collect();
+        let whose: Vec<f64> = WHOSE.iter().map(|w| w.swap(0, Relaxed) as f64 / frames).collect();
+        (on()).then(|| {
+            format!(
+                "both wrote, per frame: {:.1} dwords as a landing of ours had left them, {:.1} the title's threads', {:.1} not known; landing over the title's own bytes per frame (VICTORY_LAND_LOST): with no frame ahead {:.1} pages, {:.0} dwords the card changed, {:.2} of them the title's too ({:.2} pages); with one ahead {:.1} pages, {:.0} dwords, {:.2} of them ({:.2} pages)",
+                whose[0], whose[1], whose[2], v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[1][3]
+            )
+        })
+    }
 }
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title

@@ -610,6 +610,10 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
+    // (Private memory, never guarded: its own address.)
+    if crate::watch::low_holds(at, len) {
+        return Some(at);
+    }
     let known = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
@@ -639,6 +643,68 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
         }
     };
     (base != 0).then(|| base + offset as usize)
+}
+
+/// Another address to read the title memory `[at, at + len)` at, if it is a view
+/// of the title's pages, all of it one run of a section: in the runtime's own
+/// view of the section, which what streams in is written through, or in ours
+/// ([`beside`]); none is made for it. The caller holds
+/// `crate::watch::title_memory_reading`.
+///
+/// A view the title has just mapped has no page in the page tables: the first
+/// touch of each 4 KiB is a fault (0.6 microseconds alone, some 2 with the
+/// process's threads at work), and where shaders read what streamed in the
+/// first touch is ours.
+pub(crate) fn beside_read(at: usize, len: usize) -> Option<usize> {
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
+        return None;
+    };
+    let base = v.kept.iter().chain(&v.whole).find(|w| w.0 == section && w.1 != 0)?.1;
+    Some(base + offset as usize)
+}
+
+/// Whether title memory is read through [`beside_read`] (`VICTORY_READ_BESIDE=1`;
+/// off by default; `VICTORY_AB` can switch it in diagnostics builds).
+pub(crate) fn read_beside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_READ_BESIDE") {
+        return on;
+    }
+    #[cfg(test)]
+    if READ_BESIDE_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_BESIDE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READ_BESIDE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the last line, with [`read_beside`]: bytes copies read that way, and
+/// the other way (a change of mapping under way, pages of several places);
+/// textures and their bytes, and those the other way.
+pub(crate) static READ: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`READ`], taken, for the log: per frame.
+pub(crate) fn read_line(frames: f64) {
+    let n = READ.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if n.iter().all(|&n| n == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "title memory read beside per frame (VICTORY_READ_BESIDE): copies {:.2} MB so and {:.2} MB at the title's address; textures {:.0} of {:.2} MB so and \
+         {:.0} of {:.2} MB at the title's address",
+        n[0] / 1048576.0,
+        n[1] / 1048576.0,
+        n[2],
+        n[3] / 1048576.0,
+        n[4],
+        n[5] / 1048576.0
+    );
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
@@ -1374,6 +1440,56 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    /// View memory read through the runtime's own view of the section: the bytes
+    /// the title's address shows, of one run in one go, of several places block by
+    /// block; what is no view, or gone, as before.
+    #[test]
+    fn title_memory_is_read_beside_its_address() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, MapViewOfFileEx, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const BLOCKS: usize = 8;
+        READ_BESIDE_IN_TEST.set(true);
+        // SAFETY (all): a section and views of our own.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * K64) as u32, std::ptr::null());
+            let window = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCKS * K64).Value as usize;
+            // Two views side by side: blocks 2 and 3, then block 6.
+            let room = VirtualAlloc(std::ptr::null(), 4 * K64, 0x2000, 1) as usize;
+            VirtualFree(room as *mut c_void, 0, 0x8000);
+            let a = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, (2 * K64) as u32, 2 * K64, room as *const c_void).Value as usize;
+            let b = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, (6 * K64) as u32, K64, (room + 2 * K64) as *const c_void).Value as usize;
+            assert!(window != 0 && a == room && b == room + 2 * K64);
+            for i in 0..BLOCKS * K64 / 4 {
+                ((window + i * 4) as *mut u32).write(i as u32 ^ 0x5a5a_0000);
+            }
+            super::title_memory_section(section as usize, (BLOCKS * K64) as u64, true);
+            super::title_memory_window(section as usize, window);
+            super::title_memory_view(a, 2 * K64, section as usize, (2 * K64) as u64);
+            super::title_memory_view(b, K64, section as usize, (6 * K64) as u64);
+            assert_eq!(beside_read(a + 100, K64), Some(window + 2 * K64 + 100));
+            assert_eq!(beside_read(a + K64, 2 * K64), None, "of two places");
+            assert_eq!(beside_read(b + 5, K64 - 5), Some(window + 6 * K64 + 5));
+            assert_eq!(beside_read(b, K64 + 1), None, "past the views");
+            let read = |from: usize, len: usize| {
+                let mut out = vec![0u8; len];
+                let before = READ.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+                crate::host::copy_title(out.as_mut_ptr(), from as *const u8, len);
+                let now = READ.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(out == std::slice::from_raw_parts(from as *const u8, len), "{from:#x} {len:#x}");
+                (now[0] - before[0], now[1] - before[1])
+            };
+            // (The counts are everybody's: at least these.)
+            assert!(read(a + 4096, K64).0 >= K64 as u64);
+            assert!(read(a + 300, 3 * K64 - 400).0 >= (3 * K64 - 400) as u64, "three blocks of two places");
+            read(a + 8, 64);
+            super::views_gone(b, K64);
+            assert_eq!(beside_read(b, 16), None);
+            assert!(read(a + K64, 2 * K64).1 >= K64 as u64, "what the record does not know is read at its address");
+            super::views_gone(a, 2 * K64);
+            super::title_memory_section_gone(section as usize);
+        }
+        READ_BESIDE_IN_TEST.set(false);
     }
 
     #[test]

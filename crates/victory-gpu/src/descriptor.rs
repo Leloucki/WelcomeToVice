@@ -231,6 +231,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             // Between the rounds asked for, while submissions come.
             let mut last = std::time::Instant::now();
             loop {
+                crate::cores::apply_priority(crate::cores::Role::Helper);
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
                 while !asked {
@@ -383,6 +384,8 @@ pub(crate) fn sync_heaps() {
     let mut job_ns = [0u64; 3];
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
+    let mut never = 0u64;
+    let at_once = picked_at_once();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -556,9 +559,15 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
+                        // (Not one in a slot no draw ever read through a table
+                        // ([`picked_at_once`]): that is one shaders pick by index.)
                         if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
+                            let never = host.never_tabled(index);
+                            out.never += u64::from(never);
+                            if !(at_once && never && word(2) >> KIND_SHIFT == PLACED) {
+                                out.wait.push(index);
+                                continue;
+                            }
                         }
                     }
                     // No view, in a slot that shows none: nothing to make or
@@ -598,6 +607,7 @@ pub(crate) fn sync_heaps() {
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
+            never += part.never;
             mirrored += part.make.len() as u64;
             wait.append(&mut part.wait);
             make.append(&mut part.make);
@@ -638,6 +648,31 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    SYNC_NEVER.fetch_add(never, Relaxed);
+}
+
+/// Of the new records that would wait for a draw's table ([`sync_heaps`]), those in
+/// a slot no draw ever read through one, since the last frame line.
+#[cfg(windows)]
+static SYNC_NEVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the record of a placed texture or buffer the title copies into a slot that
+/// no draw ever read through a table is made at once (`VICTORY_PICKED_AT_ONCE=1`; off
+/// by default; `VICTORY_AB` can switch it).
+///
+/// Such a record waited four frames for a draw that reads it through a table
+/// ([`host::HostHeap::copied_wait`]); of some 8,100 a frame 500 waited for nothing:
+/// the ones shaders pick by index, the scene's own textures. Their slots showed
+/// nothing meanwhile, and the road and the ground were black for a third to half a
+/// second whenever a part of the town came closer (runs VF1 and VM1, 1/12).
+#[cfg(windows)]
+fn picked_at_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PICKED_AT_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PICKED_AT_ONCE").is_some_and(|v| v == "1"))
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -714,6 +749,7 @@ struct SyncPart {
     looked: u64,
     tabled: u64,
     nothing: u64,
+    never: u64,
     make: Vec<u32>,
     wait: Vec<u32>,
     kinds: [u64; 5],
@@ -805,6 +841,11 @@ pub(crate) fn sync_line(frames: f64) {
         split[2] / 1e6 / frames,
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
+    );
+    tracing::info!(
+        "new records in slots no table ever held, per frame: {:.1} (VICTORY_PICKED_AT_ONCE={}: 1 makes them at once)",
+        SYNC_NEVER.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
+        u8::from(picked_at_once())
     );
 }
 
@@ -1195,6 +1236,75 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// The view of placed memory that the words of a record name, of `shape`.
+fn placed_with(&(unordered, resource, rest): &Shape, i: u32, generation: u32) -> View {
+    let address = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// The shapes of [`Views`] as they are read without its lock: they are never
+/// changed, nor is one ever taken away. 98,000 views a frame are looked up by
+/// the threads that record, a shared lock each.
+struct ShapesMade {
+    /// Of [`ShapesMade::EACH`] shapes each, made when they are needed.
+    parts: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / ShapesMade::EACH],
+}
+
+impl ShapesMade {
+    const EACH: usize = 1024;
+
+    /// Shape number `at`, with the lock of [`Views`] held.
+    fn push(&self, at: usize, shape: Shape) {
+        if let Some(part) = self.parts.get(at / Self::EACH) {
+            let part = part.get_or_init(|| (0..Self::EACH).map(|_| std::sync::OnceLock::new()).collect());
+            let _ = part[at % Self::EACH].set(shape);
+        }
+    }
+
+    fn get(&self, at: usize) -> Option<&Shape> {
+        self.parts.get(at / Self::EACH)?.get()?.get(at % Self::EACH)?.get()
+    }
+}
+
+static SHAPES_MADE: ShapesMade = ShapesMade { parts: [const { std::sync::OnceLock::new() }; SHAPES / ShapesMade::EACH] };
+
+/// The numbers of shapes this thread named last, by a hash of them.
+struct ShapesNamed(Vec<(Shape, u32)>);
+
+thread_local! {
+    static SHAPES_NAMED: std::cell::RefCell<ShapesNamed> = const { std::cell::RefCell::new(ShapesNamed(Vec::new())) };
+}
+
+impl ShapesNamed {
+    const PLACES: usize = 1024;
+
+    fn place(shape: &Shape) -> usize {
+        let mut h = u64::from(shape.0) + 1;
+        for words in [&shape.1, &shape.2] {
+            for pair in words.chunks_exact(2) {
+                h = (h ^ (u64::from(pair[0]) | u64::from(pair[1]) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^= h >> 29;
+            }
+        }
+        (h >> 40) as usize % Self::PLACES
+    }
+
+    fn get(&self, place: usize, shape: &Shape) -> Option<u32> {
+        self.0.get(place).filter(|e| e.0 == *shape && e.1 != u32::MAX).map(|e| e.1)
+    }
+
+    fn put(&mut self, place: usize, shape: &Shape, at: u32) {
+        if self.0.is_empty() {
+            self.0.resize(Self::PLACES, ((false, [0; 14], [0; 14]), u32::MAX));
+        }
+        self.0[place] = (*shape, at);
+    }
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -1215,20 +1325,15 @@ impl Views {
         note_shape(&self.shape_index, &shape, self.shapes.len() + 1);
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
+        SHAPES_MADE.push(at as usize, shape);
         self.shape_index.insert(shape, at);
         Some(at)
     }
 
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_with(shape, i, generation))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1339,11 +1444,24 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    #[cfg(windows)]
+                    let quick = crate::descriptor::host::hot_caches().then(|| ShapesNamed::place(&shape));
+                    #[cfg(not(windows))]
+                    let quick: Option<usize> = None;
+                    if let Some(place) = quick
+                        && let Some(at) = SHAPES_NAMED.with(|named| named.borrow().get(place, &shape))
+                    {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        return placed_words(at, address);
+                    }
+                    let known = views_read().shape_index.get(&shape).copied();
+                    let at = known.or_else(|| views_write().shape(shape));
+                    if let Some(at) = at {
+                        if let Some(place) = quick {
+                            SHAPES_NAMED.with(|named| named.borrow_mut().put(place, &shape, at));
+                        }
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        return placed_words(at, address);
                     }
                 }
             }
@@ -1564,7 +1682,14 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            #[cfg(windows)]
+            if host::hot_caches() {
+                let shape = SHAPES_MADE.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize)?;
+                return Some(placed_with(shape, i, generation));
+            }
+            views_read().placed_of(i, generation)
+        }
         _ => None,
     }
 }

@@ -34,6 +34,30 @@ pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
 
+/// A wait of ours that nobody's call ends, kept under a name if it did end so.
+pub(crate) struct Standing {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    began: (&'static str, u64),
+}
+
+impl Standing {
+    #[inline(always)]
+    pub(crate) fn begin(_name: &'static str) -> Standing {
+        Standing {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            began: (_name, if on() { ticks() } else { 0 }),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn end(self) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if self.began.1 != 0 && on() {
+            record::stood(self.began.0, self.began.1);
+        }
+    }
+}
+
 /// A span of ours: from where it is made until it is dropped.
 #[cfg(not(all(windows, feature = "diagnostics")))]
 pub struct Span;

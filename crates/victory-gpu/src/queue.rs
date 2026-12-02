@@ -8,7 +8,9 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod ahead;
 mod behind;
+mod early;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -454,6 +456,12 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// For the log, per frame.
+#[cfg(windows)]
+pub(crate) fn waits_line(frames: f64) {
+    behind::waits_line(frames);
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {
@@ -852,6 +860,10 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
+        crate::watch::touched(at as usize, bytes);
+        // (Before the value is there to be seen.)
+        #[cfg(windows)]
+        told(at as usize, value, bytes);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -860,7 +872,53 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // (A fence's value may be there.)
+        #[cfg(windows)]
+        if bytes == 8 {
+            crate::fence_wait::moved(at.cast_const().cast());
+        }
     }
+}
+
+/// The values lists wrote when they had run, by address: the last of each; and
+/// the addresses a value waited for was found at that no list had written.
+#[cfg(windows)]
+static TOLD: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, usize), crate::host::Quick>>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+static BY_CPU: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A list that has run writes the low `bytes` (4 or 8) of `value` at `at`.
+#[cfg(windows)]
+fn told(at: usize, value: u64, bytes: usize) {
+    if !behind::card_order() {
+        return;
+    }
+    let mut told = lock(&TOLD);
+    let told = told.get_or_insert_default();
+    // (Counters and labels are few; timestamps of a ring are not.)
+    if told.len() > 1 << 16 {
+        told.clear();
+    }
+    told.insert(at, (if bytes == 4 { value & 0xffff_ffff } else { value }, bytes));
+}
+
+/// Whether what meets `wait` in memory now was written there by a list (the
+/// card's order), not by the CPU: it is the value a list wrote there last, and
+/// no other was ever found there.
+#[cfg(windows)]
+fn told_by_card(wait: &crate::list::ValueWait) -> bool {
+    let (at, bytes) = wait.place();
+    let Some(now) = wait.raw() else { return false };
+    if lock(&BY_CPU).contains(&at) {
+        return false;
+    }
+    let by_list = lock(&TOLD).as_ref().and_then(|told| told.get(&at).copied()).is_some_and(|(value, n)| {
+        n >= bytes && (if bytes == 4 { value & 0xffff_ffff } else { value }) == now
+    });
+    if !by_list {
+        lock(&BY_CPU).insert(at);
+    }
+    by_list
 }
 
 /// What the title's GPU time is made to look like, in ticks
@@ -1020,6 +1078,7 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
+        crate::fence_wait::presented();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1234,6 +1293,9 @@ extern "system" fn copy_page_mappings(
     }
     if let Some(many) = many {
         ok &= many(&gathered);
+        if !behind::on() {
+            crate::watch::mapping_settle(crate::watch::mapping_mark());
+        }
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();

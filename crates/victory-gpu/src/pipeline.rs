@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Its part in the light from voxels (`crate::voxlight`).
+    #[cfg(windows)]
+    pub(crate) voxel: Option<crate::voxlight::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -121,6 +124,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(windows)]
+                voxel: (stage == "compute").then(|| crate::voxlight::role(bytes)).flatten().inspect(|_| crate::voxlight::prepare()),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -321,6 +326,39 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether `shaders` are one of the title's programs that light what its rays hit
+/// (`CS_RaytracingResolve_*`).
+#[cfg(windows)]
+fn of_resolve(shaders: &[Arc<Shader>]) -> bool {
+    const NAME: &[u8] = b"CS_RaytracingResolve_";
+    shaders.len() == 1 && shaders[0].stage == "compute" && shaders[0].container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Whether the title's pipeline `this` lights what its rays hit while they hit nothing
+/// (the structure builder is off), and is left out (`VICTORY_RT_RESOLVE_SKIP=1`; off by
+/// default; `VICTORY_AB` can switch it).
+///
+/// The title dispatches some 930 of them a frame, indirectly, over lists its rays fill: all
+/// empty. Left out, run SK1 (30/11): 1.05 +- 0.12 ms less a frame, 51 of 54 pairs.
+#[cfg(windows)]
+pub(crate) fn idle_resolve(this: This) -> bool {
+    if this.is_null() || !pipeline(this).resolve {
+        return false;
+    }
+    let asked = || {
+        if let Some(on) = crate::live::switch("VICTORY_RT_RESOLVE_SKIP") {
+            return on;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_RT_RESOLVE_SKIP") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_RT_RESOLVE_SKIP").is_some_and(|v| v == "1"))
+    };
+    asked() && !builder_runs()
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
@@ -429,6 +467,12 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of those that light what the title's rays hit ([`idle_resolve`]).
+    #[cfg(windows)]
+    resolve: bool,
+    /// Its name, if it is watched ([`watched`]), and how often it was said to be used.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    watch: Option<(String, std::sync::atomic::AtomicU32)>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -451,8 +495,25 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let frame = crate::frame::current();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(name) = watched(&p.shaders) {
+        tracing::info!(pipeline = ?this, frame, name, callers = %crate::cullwatch::callers(), "pipeline watch (VICTORY_PIPELINE_WATCH): first bound");
+    }
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+    }
+}
+
+/// Diagnostics (`VICTORY_PIPELINE_WATCH`): the title sets pipeline `this` in a list.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn watch_call(this: This) {
+    if this.is_null() {
+        return;
+    }
+    if let Some((name, said)) = &pipeline(this).watch
+        && said.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+    {
+        tracing::info!(pipeline = ?this, name, frame = crate::frame::current(), callers = %crate::cullwatch::callers(), "pipeline watch (VICTORY_PIPELINE_WATCH): set by the title");
     }
 }
 
@@ -484,7 +545,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
-        .filter(|hash| !hash.is_empty())
+        .filter(|hash| !hash.is_empty() && *hash != "none")
         .filter_map(|hash| {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Some(hash.to_ascii_lowercase())
@@ -596,6 +657,50 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+/// Diagnostics (`VICTORY_PIPELINE_WATCH=<part of a name>,..`): the program's name, if one
+/// of the parts is in it.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn watched(shaders: &[Arc<Shader>]) -> Option<String> {
+    static PARTS: OnceLock<Vec<String>> = OnceLock::new();
+    let parts = PARTS.get_or_init(|| {
+        let set = std::env::var("VICTORY_PIPELINE_WATCH").unwrap_or_default();
+        set.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+    });
+    named_in(shaders, parts)
+}
+
+/// Diagnostics (`VICTORY_TABLE_LOOK=<part of a name>,..`): the program's name, if one of
+/// the parts is in it.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn looked_at(shaders: &[Arc<Shader>]) -> Option<String> {
+    static PARTS: OnceLock<Vec<String>> = OnceLock::new();
+    let parts = PARTS.get_or_init(|| {
+        let set = std::env::var("VICTORY_TABLE_LOOK").unwrap_or_default();
+        set.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+    });
+    named_in(shaders, parts)
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn named_in(shaders: &[Arc<Shader>], parts: &[String]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let named = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    for shader in shaders {
+        let bytes = &shader.container;
+        for part in parts {
+            let Some(at) = bytes.windows(part.len()).position(|w| w == part.as_bytes()) else {
+                continue;
+            };
+            let from = bytes[..at].iter().rposition(|b| !named(b)).map_or(0, |i| i + 1);
+            let to = bytes[at..].iter().position(|b| !named(b)).map_or(bytes.len(), |i| at + i);
+            return Some(format!("{} {}", String::from_utf8_lossy(&bytes[from..to]), shader.hash));
+        }
+    }
+    None
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
@@ -603,12 +708,20 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let watch = watched(&shaders);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(name) = &watch {
+        tracing::info!(name, out = ?out, callers = %crate::cullwatch::callers(), "pipeline watch (VICTORY_PIPELINE_WATCH): made");
+    }
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
+    #[cfg(windows)]
+    let resolve = of_resolve(&shaders);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -624,9 +737,13 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        resolve,
+        #[cfg(windows)]
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        watch: watch.map(|name| (name, std::sync::atomic::AtomicU32::new(0))),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

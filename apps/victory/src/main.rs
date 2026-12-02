@@ -20,7 +20,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "WelcomeToViceGame",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]

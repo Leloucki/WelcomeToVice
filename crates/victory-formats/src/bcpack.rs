@@ -274,9 +274,27 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    // (Kept for the thread's next stream: 8 MB for a BC7 level of 4 MB, fresh
+    // pages of the host's and zeroed each time otherwise.)
+    thread_local! {
+        static RECORDS: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    const KEPT: usize = 16 << 20;
+    let mut records = RECORDS.take();
+    if records.len() < blocks * stride {
+        records.resize(blocks * stride, 0);
+    }
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    let decoded = lanes(tables, widths, per, blocks, |_| next.next(), &mut records[..blocks * stride])
+        .and_then(|()| reconstruct(bc, &records[..blocks * stride], stride, block, dst, tables));
+    if records.len() <= KEPT {
+        RECORDS.set(records);
+    }
+    decoded
+}
+
+/// The blocks that the records say.
+fn reconstruct(bc: u8, records: &[u8], stride: usize, block: usize, dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;

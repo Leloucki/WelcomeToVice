@@ -173,6 +173,15 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
+/// Whether [`lane_core`] is on, or may come on.
+fn lane_armed() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_LANE_CORE").is_some() {
+        return true;
+    }
+    lane_core()
+}
+
 /// Threads that asked: a handle of each, and whether it is the submitting one.
 static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
@@ -260,8 +269,10 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for, but for a core of its
+    // own ([`lane_core`]; without this the core was taken from the others and
+    // given to nobody on such a processor, run PF1).
+    if fast.is_empty() && !(what == "victory-submit" && lane_armed()) {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -333,7 +344,7 @@ mod tests {
     }
 }
 
-/// The threads [`submit_priority`] raises: the submitting one, and those it
+/// The threads [`raised`] raises: the submitting one, and those it
 /// waits for (the refreshes' helpers, the copy-back's relay and landing, the
 /// sending beside it).
 #[derive(Clone, Copy)]
@@ -348,40 +359,55 @@ pub(crate) enum Role {
 /// waits for above normal (instead of normal). The PC's processor is ~86%
 /// busy in the world, and the chain a frame comes out of had ~4.8 ms of
 /// threads woken and waiting for a core (runs M1/M2, 28/11).
-pub(crate) fn submit_priority() -> bool {
+///
+/// `=2`: all of them "time critical" (15; an ordinary process's highest);
+/// `=3`: the submitting thread that, the others at +2. The title's own threads
+/// are at +2 (its eight workers) and 15 (its audio's); in motion a thread of
+/// those helping was ready without a core twice as long as it ran (run LW2,
+/// 30/11), and the title's main thread stood 60 % of its time for what they do.
+fn raised() -> u8 {
+    static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_SUBMIT_PRIORITY").as_deref().map(str::trim) {
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => u8::from(crate::switch::on("VICTORY_SUBMIT_PRIORITY")),
+    });
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_PRIORITY") {
-        return on;
+        return if on { asked.max(1) } else { 0 };
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SUBMIT_PRIORITY"))
+    asked
 }
 
 /// Called in the loop of a thread of `role`: its priority as
-/// [`submit_priority`] wants it now (set again only when that changes).
+/// [`raised`] wants it now (set again only when that changes).
 pub(crate) fn apply_priority(role: Role) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        THREAD_PRIORITY_TIME_CRITICAL,
     };
     thread_local! {
         static SET: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
-    let raised = submit_priority();
-    let want = if raised { 2 } else { 1 };
+    let raised = raised();
+    let want = 1 + raised;
     if SET.get() == want {
         return;
     }
     let first = SET.get() == 0;
     SET.set(want);
-    if first && !raised {
+    if first && raised == 0 {
         // (As it was started.)
         return;
     }
     let priority = match (role, raised) {
-        (Role::Submit, true) => THREAD_PRIORITY_HIGHEST,
-        (Role::Submit, false) => THREAD_PRIORITY_ABOVE_NORMAL,
-        (Role::Helper, true) => THREAD_PRIORITY_ABOVE_NORMAL,
-        (Role::Helper, false) => THREAD_PRIORITY_NORMAL,
+        (Role::Submit, 0) => THREAD_PRIORITY_ABOVE_NORMAL,
+        (Role::Submit, 1) => THREAD_PRIORITY_HIGHEST,
+        (Role::Submit, _) => THREAD_PRIORITY_TIME_CRITICAL,
+        (Role::Helper, 0) => THREAD_PRIORITY_NORMAL,
+        (Role::Helper, 1) => THREAD_PRIORITY_ABOVE_NORMAL,
+        (Role::Helper, 2) => THREAD_PRIORITY_TIME_CRITICAL,
+        (Role::Helper, _) => THREAD_PRIORITY_HIGHEST,
     };
     // SAFETY: this thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };

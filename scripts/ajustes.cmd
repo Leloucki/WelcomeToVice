@@ -25,8 +25,14 @@ rem Distância de detalhe ~ lod_mult=0.4;lod_mult=0.6;lod_mult=0.8;lod_mult=1.0 
 set VICTORY_TC_SET=lod_mult=0.4
 rem Texturas ~ ;1,1024;2,1024 ~ Vazio: inteiras. 1,1024 e 2,1024: um ou dois níveis a menos nas grandes.
 set VICTORY_TEXTURE_DROP=
-rem Luz ambiente ~ 0;0.4;0.6;0.8;1 ~ Para quando o ray tracing está desligado.
+rem Luz nova ~ 0;1 ~ Luz rebatida e reflexos sem ray tracing (0,4 ms de placa). Com ela a luz ambiente de baixo não age.
+set VICTORY_VOXEL_LIGHT=1
+rem Luz ambiente ~ 0;0.4;0.6;0.8;1 ~ A luz antiga, para quando o ray tracing e a luz nova estão desligados.
 set VICTORY_AMBIENT=0.8
+rem RT vazio pulado ~ 0;1 ~ Sem ray tracing, os programas vazios dele não rodam: 0,3 ms a menos.
+set VICTORY_RT_RESOLVE_SKIP=1
+rem Nuvens inteiras ~ 0;1 ~ Os blocos que faltavam nas nuvens. Mudar refaz os shaders.
+set VICTORY_LDS_LOOPS=1
 rem Passos pulados ~ none;1f69e52b2cb228b9,0908c3a85098c08c ~ O padrão pula as nuvens volumétricas (céu limpo). none: não pula nada.
 set VICTORY_SKIP_PIPELINES=1f69e52b2cb228b9,0908c3a85098c08c
 rem Textura que espera ~ 0;1 ~ Cinza, e não preta, enquanto não há memória para ela.
@@ -49,8 +55,8 @@ rem Menor buffer na placa (KB) ~  ~ Vale mais que o de MB.
 set VICTORY_CARD_BUFFERS_MIN_KB=64
 rem Janelas na placa (MB) ~ 512;1024 ~ 512 poupa 0,8 GB de VRAM com o mesmo tempo de quadro.
 set VICTORY_CARD_WINDOWS_MB=512
-rem Janelas só na placa (MB) ~ 0;1024;2048 ~ 2 GB das cópias só na placa: 1,8 GB a menos de RAM presa, 1,1 GB a mais de VRAM.
-set VICTORY_WINDOWS_BAR_MB=2048
+rem Janelas só na placa (MB) ~ 0;1024;2048;3072 ~ Cópias só na placa: menos RAM presa, mais VRAM. 3072 com as chaves do ritmo.
+set VICTORY_WINDOWS_BAR_MB=3072
 rem Manter janelas na placa ~ 0;1 ~ Anda junto com a de cima.
 set VICTORY_WINDOWS_BAR_KEEP=1
 rem Memória residente (MB) ~  ~ Piso da memória do jogo na RAM. Medido com 16 GB.
@@ -93,6 +99,14 @@ rem Uma vez por quadro ~ 0;1 ~ A mesma textura não é conferida duas vezes: 1 m
 set VICTORY_TEXTURE_ONCE=1
 rem Passadas curtas ~ 0;1 ~ Evita quadros de 300 a 800 ms quando chegam muitas.
 set VICTORY_TEXTURE_STAGE_TIGHT=1
+rem Sem esperar 4 quadros ~ 0;1 ~ Textura escolhida por número aparece na hora: chão e paredes pretos por até 1 s ao chegar perto.
+set VICTORY_PICKED_AT_ONCE=1
+rem Cinza antes de encher ~ 0;1 ~ A vaga só mostra a textura nova depois que algo foi posto nela.
+set VICTORY_FILLED_FIRST=1
+rem Passe em várias threads ~ 0;1 ~ As vagas das texturas são olhadas em várias threads.
+set VICTORY_PASS_SPREAD=1
+rem Passe ao lado ~ 0;1 ~ O passe das texturas roda numa thread própria.
+set VICTORY_PASS_BESIDE=1
 rem Intervalo da olhada (ms) ~  ~ De quanto em quanto tempo são conferidas.
 set VICTORY_TEXTURE_LOOK_MS=500
 rem Varredura (ms) ~  ~ O máximo por vez.
@@ -181,6 +195,24 @@ rem Submissão assíncrona ~ 0;1 ~ -
 set VICTORY_ASYNC_SUBMIT=1
 rem Placa acordada ~ 0;1 ~ -
 set VICTORY_CARD_AWAKE=0
+
+rem == Ritmo dos quadros ==
+rem Espera dormindo ~ 0;1 ~ O jogo dorme enquanto espera a placa, em vez de girar.
+set VICTORY_FENCE_WAIT=1
+rem Seguir antes ~ 0;1 ~ Os quadros deixam de alternar longo e curto. Precisa das duas de cima e de baixo. Se piscar algo, ponha 0.
+set VICTORY_FENCE_EARLY=1
+rem Pouso sem sobrescrever ~ 0;1 ~ O que a placa escreveu não apaga o que o jogo acabou de escrever.
+set VICTORY_LAND_KEEP=1
+rem Heap vigiado pelo Windows ~ 0;1 ~ Faltas de página por quadro: 385 para 45.
+set VICTORY_LOW_WATCH=1
+rem Trava compartilhada ~ 0;1 ~ Espera na trava das guardas: 13 a 25 ms de CPU para quase 0.
+set VICTORY_GUARD_SHARED=1
+rem Leitura ao lado ~ 0;1 ~ Lê a memória do jogo sem falta de página: 1,5 ms de CPU a menos.
+set VICTORY_READ_BESIDE=1
+rem Só o que mudou ~ 0;1 ~ Recopia só as páginas cujo conteúdo mudou.
+set VICTORY_COPY_SAME=1
+rem Conta da memória (s) ~ 0;60 ~ A linha de memória do log, sem travar ninguém.
+set VICTORY_METER_MEMORY_S=60
 
 rem == Só NVIDIA ==
 rem Bytes das vistas ~  ~ Deixe em 0 na NVIDIA. Mudar refaz os shaders.

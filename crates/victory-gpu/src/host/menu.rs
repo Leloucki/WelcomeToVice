@@ -1,29 +1,52 @@
 //! The settings menu: F1 while one of our windows has the focus (and
 //! `VICTORY_MENU` is not `0`), or a pad's LB, RB and d-pad down together. A
-//! panel at the left of the picture: W and S (or the arrows) pick a row, A
-//! and D change it, E (Enter) uses it, Q or Esc goes back. While it is shown
-//! the title gets neither keyboard nor pad. Most of what it holds changes at
-//! once (`crate::live`); what does not says so. "Save" writes
-//! `VICTORY_MENU_FILE`, a batch file of `set NAME=value` lines the launcher
-//! calls after its own settings (`jogar.cmd`). It also shows the frame rate
-//! (`VICTORY_MENU_COUNTER`), small, at the top right.
+//! panel at the left of the picture with a page for each subject: Q and E go
+//! from page to page, W and S (or the arrows) pick a row, A and D change it,
+//! Enter or Space uses it, Delete puts it back, Esc or F1 closes; the mouse
+//! does the same. While it is shown the title gets neither keyboard nor pad.
+//! Most of what it holds (`menu/items.rs`) changes at once (`crate::live`);
+//! what does not says so, and R (twice) closes the title and starts it again.
+//! What changes is kept by itself (`menu/store.rs`). F3 goes through the
+//! levels of the numbers on the picture (`menu/hud.rs`).
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::core::BOOL;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+};
 
 use super::{Host, HostList, menu_ui, travel};
+
+#[path = "menu/grade.rs"]
+mod grade;
+#[path = "menu/hud.rs"]
+mod hud;
+#[path = "menu/items.rs"]
+mod items;
+#[path = "menu/passes.rs"]
+mod passes;
+#[path = "menu/store.rs"]
+mod store;
+
+use items::{Item, Kind, PAGES};
 
 /// Seven rows of five dots, the leftmost the highest bit (letters, digits
 /// and some signs; lower case is drawn as upper case).
 #[rustfmt::skip]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
@@ -100,7 +123,7 @@ pub(crate) fn in_world() -> bool {
 
 /// A present: whether the world is on the screen by now ([`WORLD`]).
 fn note_world() {
-    use std::sync::atomic::{AtomicU32, AtomicU64};
+    use std::sync::atomic::AtomicU32;
     static LAST: AtomicU64 = AtomicU64::new(0);
     static RUN: AtomicU32 = AtomicU32::new(0);
     if in_world() {
@@ -126,70 +149,25 @@ pub(crate) fn open() -> bool {
     OPEN.load(Relaxed)
 }
 
-/// The profiles (for the next start): the render scale of the title's
-/// FidelityFX path (`VICTORY_FFX_SCALE`, set when the title is loaded;
-/// none: the title's own 2/3) and the name. DLSS's mode follows the scale.
-/// (DLAA, a scale of 1.0, is not one: the title stopped at its own
-/// breakpoint, +0x2219650, while loading, run PF1 of 28/11; its upscaler's
-/// context is made for 1280x720 at most. 0.58 and 0.5 ran, PF2/PF3.)
-const PROFILES: [(Option<&str>, &str); 3] = [(None, "Qualidade"), (Some("0.58"), "Balanceado"), (Some("0.5"), "Desempenho")];
-
-/// Frame generation chosen for the next start, when this one has none
-/// (`u32::MAX`: not chosen: off).
-static FRAMEGEN_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-
-fn framegen_next() -> bool {
-    FRAMEGEN_NEXT.load(Relaxed) == 1
+/// Whether the player is to take a step (`travel`'s).
+pub(crate) fn step() -> bool {
+    travel::step()
 }
 
-/// The profile and ray tracing chosen for the next start (`u32::MAX`: not
-/// looked at yet; then as this start has them).
-static PROFILE_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-static RAY_TRACING_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-
-/// This start's profile (by [`PROFILES`]).
-fn profile_now() -> usize {
-    let scale = std::env::var("VICTORY_FFX_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok());
-    match scale {
-        Some(s) if s > 0.54 && s < 0.62 => 1,
-        Some(s) if s <= 0.54 => 2,
-        _ => 0,
-    }
+/// What the menu says about the pass a shader belongs to
+/// (`pipeline::skipped_shader`).
+pub(crate) fn skips(hash: &str) -> Option<bool> {
+    items::skips(hash)
 }
 
-/// This start's ray tracing (`VICTORY_BVH_BUILDER=1`).
-fn ray_tracing_now() -> bool {
-    std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
-}
+/// The user asked for the title to be closed and started again.
+static REOPEN: AtomicBool = AtomicBool::new(false);
 
-fn profile_next() -> usize {
-    let p = PROFILE_NEXT.load(Relaxed);
-    if p == u32::MAX { profile_now() } else { p as usize }
+/// What the next start's environment is to be, if the user asked for one now
+/// (`victory_hle`'s window procedure, as the window is closed).
+pub(crate) fn reopening() -> Option<Vec<(String, String)>> {
+    REOPEN.load(Relaxed).then(store::environment)
 }
-
-fn ray_tracing_next() -> bool {
-    let r = RAY_TRACING_NEXT.load(Relaxed);
-    if r == u32::MAX { ray_tracing_now() } else { r == 1 }
-}
-
-/// The profile one step on or back (for the next start).
-fn change_profile(up: bool) {
-    let n = PROFILES.len();
-    let next = if up { (profile_next() + 1) % n } else { (profile_next() + n - 1) % n };
-    PROFILE_NEXT.store(next as u32, Relaxed);
-    tracing::info!(profile = PROFILES[next].1, "the settings menu: profile (next start)");
-}
-
-/// Ray tracing on or off (for the next start).
-fn change_ray_tracing() {
-    let next = !ray_tracing_next();
-    RAY_TRACING_NEXT.store(u32::from(next), Relaxed);
-    tracing::info!(on = next, "the settings menu: ray tracing (next start)");
-}
-
-/// The DLSS models in the menu's order (`crate::streamline::dlss_preset`'s
-/// numbers): the default, J, K, L, M.
-const MODELS: [u32; 5] = [0, 10, 11, 12, 13];
 
 /// Whether one of our windows has the focus.
 fn focused() -> bool {
@@ -199,298 +177,27 @@ fn focused() -> bool {
     process == std::process::id()
 }
 
-/// The DLSS model one step on or back (the default, J, K, L, M), at once.
-fn change_model(up: bool) {
-    if !crate::streamline::dlss() {
-        return;
-    }
-    let now = crate::streamline::dlss_preset();
-    let i = MODELS.iter().position(|&m| m == now).unwrap_or(0);
-    let next = MODELS[if up { (i + 1) % MODELS.len() } else { (i + MODELS.len() - 1) % MODELS.len() }];
-    crate::streamline::set_dlss_preset(next);
-    tracing::info!(model = crate::streamline::dlss_preset_name(next), "the settings menu: DLSS model");
+/// Where the menu is: the page, and the row chosen on each.
+struct State {
+    page: usize,
+    rows: [usize; PAGES.len()],
+    note: String,
+    /// Whether the last press came from a pad: its buttons are shown.
+    pad: bool,
+    /// Something is to be painted again.
+    changed: bool,
+    /// A second press of the same kind does it: to start again, to put
+    /// everything back.
+    sure: Option<(Press, Instant)>,
+    /// What can be clicked, as last painted: boxes in the panel's pixels.
+    hits: Vec<([i32; 4], Click)>,
 }
 
-/// The model's name in the menu.
-fn model_name(p: u32) -> &'static str {
-    match crate::streamline::dlss_preset_name(p) {
-        "" => "Padrão",
-        name => name,
-    }
-}
+static STATE: Mutex<State> =
+    Mutex::new(State { page: 0, rows: [0; PAGES.len()], note: String::new(), pad: false, changed: true, sure: None, hits: Vec::new() });
 
-/// Frame generation one step more or less (off, 2x .. as many as the card
-/// makes), at once.
-fn change_frames(up: bool) {
-    let (started, now, most) = crate::streamline::frames_now();
-    if !started {
-        // Not started this time (`VICTORY_FRAMEGEN=0`): on or off for the next.
-        let next = !framegen_next();
-        FRAMEGEN_NEXT.store(u32::from(next), Relaxed);
-        tracing::info!(on = next, "the settings menu: frame generation (next start)");
-        return;
-    }
-    let next = if up { (now + 1) % (most + 1) } else { (now + most) % (most + 1) };
-    crate::streamline::set_frames(next);
-    tracing::info!(frames = next, "the settings menu: frame generation");
-}
-
-
-// ---- what the menu holds ----
-
-/// What an item is.
-#[derive(Clone, Copy)]
-enum Kind {
-    /// A number kept in `crate::live` under the name of the environment
-    /// variable it stands for; shown times `show` with `unit`.
-    Num { var: &'static str, default: f32, min: f32, max: f32, step: f32, show: f32, unit: &'static str, zero: &'static str },
-    /// A switch kept the same way.
-    Tog { var: &'static str, default: bool },
-    /// The shaders of some passes of the title's, left out (`crate::live`
-    /// turns them back on): clouds and motion blur.
-    Pass { group: Pass, default: bool },
-    Frames,
-    Model,
-    Profile,
-    RayTracing,
-    Textures,
-    Detail,
-    /// The profile, the distance of detail and the textures together.
-    Preset,
-    /// A place that can be gone to: one known from the start, one of the
-    /// user's, the one before the last jump, some metres up.
-    Known(usize),
-    Slot(usize),
-    Before,
-    Lift,
-    Counter,
-    Save,
-    Close,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Pass {
-    Clouds,
-    Blur,
-}
-
-struct Item {
-    label: &'static str,
-    help: &'static str,
-    kind: Kind,
-    /// Only the next start has it.
-    later: bool,
-}
-
-struct Page {
-    title: &'static str,
-    /// A character of the system's icon face.
-    icon: char,
-    help: &'static str,
-    items: &'static [Item],
-}
-
-const fn num(
-    label: &'static str,
-    help: &'static str,
-    var: &'static str,
-    default: f32,
-    (min, max, step): (f32, f32, f32),
-    show: f32,
-    unit: &'static str,
-    zero: &'static str,
-) -> Item {
-    Item { label, help, kind: Kind::Num { var, default, min, max, step, show, unit, zero }, later: false }
-}
-
-const fn place(i: usize) -> Item {
-    Item { label: travel::KNOWN[i].0, help: "E leva você até lá. Use a pé e fora de missão.", kind: Kind::Known(i), later: false }
-}
-
-const fn slot(i: usize, label: &'static str) -> Item {
-    Item { label, help: "E vai até lá (vazio: guarda). D guarda onde você está agora.", kind: Kind::Slot(i), later: false }
-}
-
-const PAGES: &[Page] = &[
-    Page {
-        title: "Qualidade",
-        icon: '\u{E9E9}',
-        help: "Os níveis do jogo: desempenho, balanceado, qualidade.",
-        items: &[
-            Item { label: "Predefinição", help: "Muda a resolução interna, o detalhe e as texturas juntos.", kind: Kind::Preset, later: true },
-            Item { label: "Resolução interna", help: "O tamanho em que o jogo desenha, antes do DLSS.", kind: Kind::Profile, later: true },
-            Item { label: "Distância de detalhe", help: "Até onde o jogo desenha com detalhe. É o que mais pesa.", kind: Kind::Detail, later: true },
-            Item { label: "Texturas", help: "Um nível a menos baixou a VRAM de 83% para 75%. De longe é igual.", kind: Kind::Textures, later: true },
-            Item { label: "Nuvens", help: "Volumes de nuvem no céu. Sem elas o céu fica limpo.", kind: Kind::Pass { group: Pass::Clouds, default: true }, later: false },
-            Item { label: "Borrão de movimento", help: "Borra ao girar a câmera.", kind: Kind::Pass { group: Pass::Blur, default: true }, later: false },
-            Item { label: "Ray tracing", help: "Pesado: ~16 ms a mais por quadro e a placa no limite.", kind: Kind::RayTracing, later: true },
-        ],
-    },
-    Page {
-        title: "Imagem",
-        icon: '\u{E7F4}',
-        help: "Quadros gerados e DLSS.",
-        items: &[
-            Item { label: "Quadros gerados", help: "A placa cria quadros entre os reais. Fica mais liso; o controle responde igual.", kind: Kind::Frames, later: false },
-            Item { label: "Modelo do DLSS", help: "Qual modelo reconstrói a imagem. Muda na hora.", kind: Kind::Model, later: false },
-        ],
-    },
-    Page {
-        title: "Luz",
-        icon: '\u{E706}',
-        help: "A luz dentro das casas, sem ray tracing.",
-        items: &[
-            num("Reflexos", "Teto do brilho refletido. Baixo tira o branco da pele, dos olhos e do chão.", "VICTORY_REFLECT_MOST", 0.0, (0.0, 1.0, 0.05), 100.0, "%", "Do jogo"),
-            num("Luz mínima", "Clareia os cantos escuros.", "VICTORY_AMBIENT_FLOOR", 0.0, (0.0, 0.6, 0.05), 100.0, "%", "Do jogo"),
-            num("Poeira no ar", "Limite da luz na poeira e nos vidros. Zero deixa como o jogo faz.", "VICTORY_AMBIENT_ALPHA", 0.0, (0.0, 8.0, 0.5), 1.0, "x", "Do jogo"),
-            num("Neblina interna", "Quanto o ar do cômodo pode brilhar. Zero deixa como o jogo faz.", "VICTORY_AMBIENT_AIR", 0.0, (0.0, 4.0, 0.25), 1.0, "x", "Do jogo"),
-            num("Clarão", "Quantas vezes a luz do jogo pode passar da estimada.", "VICTORY_AMBIENT_MOST", 4.0, (1.0, 6.0, 0.5), 1.0, "x", ""),
-            num("Luz da casa", "Força da luz que substitui o ray tracing. Zero desliga.", "VICTORY_AMBIENT", 0.8, (0.0, 1.2, 0.1), 100.0, "%", "Desligada"),
-            Item { label: "Sombra nos cantos", help: "Usa a profundidade certa da cena.", kind: Kind::Tog { var: "VICTORY_AMBIENT_DEPTH", default: false }, later: false },
-        ],
-    },
-    Page {
-        title: "Desempenho",
-        icon: '\u{E945}',
-        help: "Chaves de CPU.",
-        items: &[
-            Item { label: "Escrita ao lado", help: "1,4 ms a menos por quadro nos nossos testes.", kind: Kind::Tog { var: "VICTORY_STORE_BESIDE", default: false }, later: false },
-            Item { label: "Prioridade alta", help: "Testada: sem ganho provado.", kind: Kind::Tog { var: "VICTORY_SUBMIT_PRIORITY", default: false }, later: false },
-            Item { label: "Textura em espera cinza", help: "Cinza no lugar de preto quando a placa está cheia.", kind: Kind::Tog { var: "VICTORY_HELD_NEUTRAL", default: false }, later: false },
-        ],
-    },
-    Page {
-        title: "Teleporte",
-        icon: '\u{E707}',
-        help: "Vai para um lugar do mapa, ou guarda onde você está.",
-        items: &[
-            place(0),
-            place(1),
-            place(2),
-            place(3),
-            slot(0, "Lugar 1"),
-            slot(1, "Lugar 2"),
-            slot(2, "Lugar 3"),
-            slot(3, "Lugar 4"),
-            slot(4, "Lugar 5"),
-            Item { label: "Voltar", help: "Volta para onde você estava antes do último salto.", kind: Kind::Before, later: false },
-            Item { label: "Subir 3 m", help: "Para sair de um buraco ou de dentro de algo.", kind: Kind::Lift, later: false },
-        ],
-    },
-    Page {
-        title: "Contador",
-        icon: '\u{E916}',
-        help: "O número no canto da tela.",
-        items: &[Item { label: "Mostrar", help: "Só o FPS, FPS e tempo do quadro, ou nada.", kind: Kind::Counter, later: false }],
-    },
-];
-
-/// The rows under the pages on the first screen.
-const ROOT_EXTRA: &[Item] = &[
-    Item { label: "Salvar", help: "Guarda tudo para o próximo início (menu.cmd).", kind: Kind::Save, later: false },
-    Item { label: "Fechar", help: "Volta para o jogo.", kind: Kind::Close, later: false },
-];
-
-/// The counter's name in `crate::live` and what it shows: 0 nothing, 1 the
-/// rate, 2 the rate and the frame's time.
-const COUNTER: &str = "VICTORY_MENU_COUNTER";
-const COUNTER_NAMES: [&str; 3] = ["Nada", "Só o FPS", "FPS e tempo"];
-
-fn counter() -> usize {
-    crate::live::number(COUNTER)
-        .or_else(|| std::env::var(COUNTER).ok().and_then(|v| v.trim().parse::<f32>().ok()))
-        .map_or(0, |v| (v as usize).min(2))
-}
-
-/// The textures' levels asked for the next start (`u32::MAX`: as this one).
-static TEXTURES_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-const TEXTURE_NAMES: [&str; 3] = ["Normal", "1 nível a menos", "2 níveis a menos"];
-
-fn textures_now() -> usize {
-    let v = std::env::var("VICTORY_TEXTURE_DROP").unwrap_or_default();
-    v.split(',').next().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(2)
-}
-
-fn textures_next() -> usize {
-    match TEXTURES_NEXT.load(Relaxed) {
-        u32::MAX => textures_now(),
-        n => n as usize,
-    }
-}
-
-/// The share of the title's distances of detail (`lod_mult` in
-/// `VICTORY_TC_SET`, which the title's tables are given as they load).
-const DETAILS: [(&str, &str); 4] = [("1", "Normal"), ("0.6", "60%"), ("0.4", "40%"), ("0.25", "25%")];
-/// The one asked for the next start (`u32::MAX`: as this one).
-static DETAIL_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-
-/// The share `VICTORY_TC_SET` (`set`) asks for.
-fn detail_in(set: &str) -> f32 {
-    set.split(',')
-        .filter_map(|e| e.split_once('='))
-        .find(|(name, _)| name.trim() == "lod_mult")
-        .and_then(|(_, v)| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1.0)
-}
-
-/// `VICTORY_TC_SET` (`set`) with another share, its other names kept.
-fn with_detail(set: &str, share: &str) -> String {
-    let mut list: Vec<String> =
-        set.split(',').map(str::trim).filter(|e| !e.is_empty() && e.split('=').next().map(str::trim) != Some("lod_mult")).map(str::to_string).collect();
-    if share != "1" {
-        list.push(format!("lod_mult={share}"));
-    }
-    list.join(",")
-}
-
-fn detail_set() -> String {
-    std::env::var("VICTORY_TC_SET").unwrap_or_default()
-}
-
-/// The entry nearest to this start's share.
-fn detail_now() -> usize {
-    let now = detail_in(&detail_set());
-    let off = |i: usize| (DETAILS[i].0.parse::<f32>().unwrap_or(1.0) - now).abs();
-    (0..DETAILS.len()).min_by(|&a, &b| off(a).total_cmp(&off(b))).unwrap_or(0)
-}
-
-fn detail_next() -> usize {
-    match DETAIL_NEXT.load(Relaxed) {
-        u32::MAX => detail_now(),
-        n => n as usize,
-    }
-}
-
-/// The presets: the profile, the distance of detail and the textures.
-/// (The title's own preset is not shown on this console, and the one in its
-/// `settings.xml` changes nothing: runs Q0a to Q3 of 29/11.)
-const PRESETS: [(&str, [usize; 3]); 3] = [("Qualidade", [0, 0, 0]), ("Balanceado", [1, 2, 1]), ("Desempenho", [2, 3, 2])];
-
-/// The preset the next start has, if it is one.
-fn preset_next() -> Option<usize> {
-    let now = [profile_next(), detail_next(), textures_next()];
-    PRESETS.iter().position(|(_, p)| *p == now)
-}
-
-fn change_preset(up: bool) {
-    let n = PRESETS.len();
-    let next = match preset_next() {
-        Some(i) if up => (i + 1) % n,
-        Some(i) => (i + n - 1) % n,
-        None if up => 0,
-        None => n - 1,
-    };
-    let [profile, detail, textures] = PRESETS[next].1;
-    PROFILE_NEXT.store(profile as u32, Relaxed);
-    DETAIL_NEXT.store(detail as u32, Relaxed);
-    TEXTURES_NEXT.store(textures as u32, Relaxed);
-    tracing::info!(preset = PRESETS[next].0, "the settings menu: a preset (next start)");
-}
-
-/// Whether the player is to take a step (`travel`'s).
-pub(crate) fn step() -> bool {
-    travel::step()
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Says `note` under the rows (from another thread).
@@ -500,389 +207,222 @@ pub(super) fn say(note: &str) {
     s.changed = true;
 }
 
-/// A press on a row of places; what to say about it (none: not such a row).
-fn go(item: &Item, what: Press) -> Option<String> {
-    let used = what == Press::Use;
-    Some(match item.kind {
-        Kind::Known(i) if used => travel::jump(travel::KNOWN[i].1),
-        Kind::Slot(i) => match travel::slot(i) {
-            Some(to) if used => travel::jump(to),
-            None if used => travel::keep(i),
-            _ if what == Press::Right => travel::keep(i),
-            _ => String::new(),
-        },
-        Kind::Before if used => match travel::before() {
-            Some(to) => travel::jump(to),
-            None => "Você ainda não saltou.".into(),
-        },
-        Kind::Lift if used => match travel::here() {
-            Some([x, y, z]) => travel::jump([x, y, z + 3.0]),
-            None => "Não achei o personagem.".into(),
-        },
-        Kind::Known(_) | Kind::Before | Kind::Lift => String::new(),
-        _ => return None,
-    })
-}
-
-/// What a number is now: the menu's, or the environment's.
-fn number_now(var: &str, default: f32) -> f32 {
-    crate::live::number(var)
-        .or_else(|| std::env::var(var).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()))
-        .unwrap_or(default)
-}
-
-fn switch_now(var: &str, default: bool) -> bool {
-    crate::live::switch(var).unwrap_or_else(|| match std::env::var_os(var) {
-        Some(v) => v == "1",
-        None => default,
-    })
-}
-
-/// The shaders of a pass as `VICTORY_SKIP_PIPELINES` has them.
-const CLOUDS: [&str; 2] = ["1f69e52b2cb228b9", "0908c3a85098c08c"];
-const BLUR: [&str; 4] = ["9f3ecb8d133084bf", "51e19585b4753814", "aaabcd7a8ec90db8", "2a00e6082220d9a5"];
-
-impl Pass {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Pass::Clouds => "VICTORY_MENU_CLOUDS",
-            Pass::Blur => "VICTORY_MENU_BLUR",
-        }
-    }
-    fn hashes(self) -> &'static [&'static str] {
-        match self {
-            Pass::Clouds => &CLOUDS,
-            Pass::Blur => &BLUR,
-        }
-    }
-}
-
-/// What the menu says about the pass a shader belongs to: none, or whether
-/// its draws are left out (`pipeline::skipped_shader`).
-pub(crate) fn skips(hash: &str) -> Option<bool> {
-    for pass in [Pass::Clouds, Pass::Blur] {
-        if let Some(on) = crate::live::switch(pass.name())
-            && pass.hashes().contains(&hash)
-        {
-            return Some(!on);
-        }
-    }
-    None
-}
-
-/// Whether the environment leaves out the passes at all (the menu's first
-/// word on it).
-fn pass_now(pass: Pass, default: bool) -> bool {
-    crate::live::switch(pass.name()).unwrap_or_else(|| {
-        let skip = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        if skip.split(',').any(|h| pass.hashes().contains(&h.trim())) { false } else { default }
-    })
-}
-
-/// The menu's screen: a page or the first one, and the row chosen on each.
-struct State {
-    page: Option<usize>,
-    root: usize,
-    item: usize,
-    note: String,
-    changed: bool,
-}
-
-static STATE: Mutex<State> = Mutex::new(State { page: None, root: 0, item: 0, note: String::new(), changed: true });
-
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// A press: what it asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Press {
+pub(super) enum Press {
     Toggle,
+    Level,
     Up,
     Down,
     Left,
     Right,
     Use,
-    Back,
+    Close,
+    Before,
+    After,
+    Default,
+    Reopen,
 }
 
-const ROOT_ROWS: usize = PAGES.len() + ROOT_EXTRA.len();
+/// What a click is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Click {
+    Page(usize),
+    Row(usize),
+    Less(usize),
+    More(usize),
+    Reopen,
+}
 
-/// The items of the screen that shows.
-fn rows(s: &State) -> usize {
-    match s.page {
-        Some(p) => PAGES[p].items.len(),
-        None => ROOT_ROWS,
+/// How long a second press counts as one.
+const SURE: Duration = Duration::from_secs(4);
+
+/// The rows of a page that can be chosen.
+fn rows(page: usize) -> Vec<usize> {
+    (0..PAGES[page].items.len()).filter(|&i| items::can_choose(&PAGES[page].items[i])).collect()
+}
+
+impl State {
+    /// The row chosen, put on one that can be.
+    fn row(&mut self) -> Option<usize> {
+        let all = rows(self.page);
+        let now = self.rows[self.page];
+        let row = if all.contains(&now) { now } else { *all.iter().rfind(|&&r| r < now).or(all.first())? };
+        self.rows[self.page] = row;
+        Some(row)
+    }
+
+    fn step(&mut self, down: bool) {
+        let all = rows(self.page);
+        let Some(now) = self.row() else { return };
+        let i = all.iter().position(|&r| r == now).unwrap_or(0);
+        let n = all.len();
+        self.rows[self.page] = all[if down { (i + 1) % n } else { (i + n - 1) % n }];
+    }
+
+    fn go(&mut self, page: usize) {
+        self.page = page;
+        self.note.clear();
+        self.sure = None;
+    }
+
+    /// Whether `what` was pressed a moment ago too; else it is remembered.
+    fn sure(&mut self, what: Press) -> bool {
+        let was = self.sure.take().is_some_and(|(p, at)| p == what && at.elapsed() < SURE);
+        if !was {
+            self.sure = Some((what, Instant::now()));
+        }
+        was
     }
 }
 
-fn press(what: Press) {
-    if what == Press::Toggle {
-        let was = OPEN.fetch_xor(true, Relaxed);
-        let mut s = state();
-        s.page = None;
-        s.note.clear();
-        s.changed = true;
-        tracing::info!(open = !was, "the settings menu");
-        return;
-    }
-    if !open() {
-        return;
+fn press(what: Press, pad: bool) {
+    match what {
+        Press::Toggle => {
+            let was = OPEN.fetch_xor(true, Relaxed);
+            let mut s = state();
+            s.note.clear();
+            (s.changed, s.pad, s.sure) = (true, pad, None);
+            drop(s);
+            pictures().panel = None;
+            if was {
+                store::flush();
+            }
+            tracing::info!(open = !was, "the settings menu");
+            return;
+        }
+        Press::Level => {
+            let it = level_row();
+            items::change(it, true);
+            state().changed = true;
+            return;
+        }
+        _ if !open() => return,
+        _ => {}
     }
     let mut s = state();
-    s.changed = true;
-    let n = rows(&s);
-    let row = if s.page.is_some() { s.item } else { s.root };
+    (s.changed, s.pad) = (true, pad);
+    let n = PAGES.len();
     match what {
         Press::Up | Press::Down => {
-            let next = if what == Press::Down { (row + 1) % n } else { (row + n - 1) % n };
-            if s.page.is_some() { s.item = next } else { s.root = next }
+            s.step(what == Press::Down);
             s.note.clear();
         }
-        Press::Back => {
-            if s.page.is_some() {
-                s.page = None;
+        Press::Before | Press::After => {
+            let to = (s.page + if what == Press::After { 1 } else { n - 1 }) % n;
+            s.go(to);
+        }
+        Press::Close => {
+            drop(s);
+            OPEN.store(false, Relaxed);
+            store::flush();
+            return;
+        }
+        Press::Reopen => {
+            if items::waiting() == 0 {
+                s.note = "Não há mudança esperando para reabrir.".into();
+            } else if s.sure(Press::Reopen) {
+                s.note = "Reabrindo...".into();
+                drop(s);
+                reopen();
+                return;
             } else {
-                OPEN.store(false, Relaxed);
+                s.note = "De novo para reabrir. O que o jogo não salvou se perde.".into();
             }
         }
-        Press::Use | Press::Right | Press::Left => match s.page {
-            None if row < PAGES.len() => {
-                if what != Press::Left {
-                    s.page = Some(row);
-                    s.item = 0;
-                }
-            }
-            None => {
+        Press::Use | Press::Right | Press::Left | Press::Default => {
+            let Some(row) = s.row() else { return };
+            let it = &PAGES[s.page].items[row];
+            if matches!(it.kind, Kind::ResetAll) {
                 if what == Press::Use {
-                    match ROOT_EXTRA[row - PAGES.len()].kind {
-                        Kind::Save => s.note = save(),
-                        _ => OPEN.store(false, Relaxed),
+                    if s.sure(Press::Use) {
+                        items::reset_all();
+                        s.note = "Tudo no padrão.".into();
+                    } else {
+                        s.note = "De novo para voltar tudo ao padrão.".into();
                     }
                 }
+                return;
             }
-            Some(p) => {
-                let item = &PAGES[p].items[row];
-                match go(item, what) {
-                    Some(note) => s.note = note,
-                    None => change(item, what != Press::Left),
-                }
-            }
-        },
-        Press::Toggle => {}
-    }
-}
-
-/// The item one step on or back.
-fn change(item: &Item, up: bool) {
-    match item.kind {
-        Kind::Num { var, default, min, max, step, .. } => {
-            let now = number_now(var, default);
-            let next = (now + if up { step } else { -step }).clamp(min, max);
-            // Steps of a sixteenth do not add up: to the nearest of them.
-            let next = ((next - min) / step).round() * step + min;
-            crate::live::set(var, next.clamp(min, max));
-            tracing::info!(var, value = next, "the settings menu: a number");
-        }
-        Kind::Tog { var, default } => {
-            let next = !switch_now(var, default);
-            crate::live::set(var, f32::from(u8::from(next)));
-            tracing::info!(var, on = next, "the settings menu: a switch");
-        }
-        Kind::Pass { group, default } => {
-            let next = !pass_now(group, default);
-            crate::live::set(group.name(), f32::from(u8::from(next)));
-            tracing::info!(?group, on = next, "the settings menu: a pass");
-        }
-        Kind::Frames => change_frames(up),
-        Kind::Model => change_model(up),
-        Kind::Profile => change_profile(up),
-        Kind::RayTracing => change_ray_tracing(),
-        Kind::Textures => {
-            let n = TEXTURE_NAMES.len();
-            let next = if up { (textures_next() + 1) % n } else { (textures_next() + n - 1) % n };
-            TEXTURES_NEXT.store(next as u32, Relaxed);
-        }
-        Kind::Detail => {
-            let n = DETAILS.len();
-            let next = if up { (detail_next() + 1) % n } else { (detail_next() + n - 1) % n };
-            DETAIL_NEXT.store(next as u32, Relaxed);
-            tracing::info!(share = DETAILS[next].0, "the settings menu: distance of detail (next start)");
-        }
-        Kind::Preset => change_preset(up),
-        Kind::Counter => {
-            let next = if up { (counter() + 1) % 3 } else { (counter() + 2) % 3 };
-            crate::live::set(COUNTER, next as f32);
-        }
-        Kind::Known(_) | Kind::Slot(_) | Kind::Before | Kind::Lift | Kind::Save | Kind::Close => {}
-    }
-}
-
-/// The name a value is shown by.
-fn value(item: &Item) -> String {
-    match item.kind {
-        Kind::Num { var, default, show, unit, zero, .. } => {
-            if !zero.is_empty() && number_now(var, default) == 0.0 {
-                return zero.into();
-            }
-            let v = number_now(var, default) * show;
-            let t = if (v - v.round()).abs() < 0.005 { format!("{}", v.round() as i64) } else { format!("{v:.2}").trim_end_matches('0').to_string() };
-            format!("{}{unit}", t.replace('.', ","))
-        }
-        Kind::Tog { var, default } => on_off(switch_now(var, default)),
-        Kind::Pass { group, default } => on_off(pass_now(group, default)),
-        Kind::Frames => {
-            let (started, frames, _) = crate::streamline::frames_now();
-            if !started {
-                if framegen_next() { "2x ao reabrir".into() } else { "Desligado".into() }
-            } else if frames == 0 {
-                "Desligado".into()
+            s.note.clear();
+            if what == Press::Default {
+                items::reset(it);
+                s.row();
+            } else if let Some(note) = items::used(it, what) {
+                s.note = note;
             } else {
-                format!("{}x", frames + 1)
+                items::change(it, what != Press::Left);
             }
         }
-        Kind::Model => {
-            if crate::streamline::dlss() { model_name(crate::streamline::dlss_preset()).into() } else { "Sem DLSS".into() }
+        Press::Toggle | Press::Level => {}
+    }
+}
+
+/// The overlay's level.
+fn level_row() -> &'static Item {
+    static PLACE: OnceLock<&'static Item> = OnceLock::new();
+    PLACE.get_or_init(|| {
+        let of = |it: &&&Item| matches!(it.kind, Kind::Sel { var, .. } if var == items::LEVEL);
+        PAGES.iter().flat_map(|p| p.items).collect::<Vec<_>>().iter().find(of).copied().expect("the row of the overlay's level")
+    })
+}
+
+/// Closes the title as its window's button does, to be started again.
+fn reopen() {
+    store::flush();
+    OPEN.store(false, Relaxed);
+    REOPEN.store(true, Relaxed);
+    tracing::info!("the settings menu: the title is closed and started again");
+    // SAFETY: a message to one of our windows.
+    unsafe {
+        let window = if focused() { GetForegroundWindow() } else { shown_window() };
+        if !window.is_null() {
+            PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
         }
-        Kind::Profile => PROFILES[profile_next()].1.into(),
-        Kind::RayTracing => on_off(ray_tracing_next()),
-        Kind::Textures => TEXTURE_NAMES[textures_next()].into(),
-        Kind::Detail => DETAILS[detail_next()].1.into(),
-        Kind::Preset => preset_next().map_or("Personalizado", |i| PRESETS[i].0).into(),
-        Kind::Known(i) => travel::far(travel::KNOWN[i].1),
-        Kind::Slot(i) => travel::slot(i).map_or_else(|| "Vazio".into(), travel::far),
-        Kind::Before => travel::before().map_or_else(String::new, travel::far),
-        Kind::Counter => COUNTER_NAMES[counter()].into(),
-        Kind::Lift | Kind::Save | Kind::Close => String::new(),
     }
 }
 
-fn on_off(on: bool) -> String {
-    if on { "Ligado".into() } else { "Desligado".into() }
-}
-
-/// How far along a number is, for its bar (none: no bar).
-fn along(item: &Item) -> Option<f32> {
-    match item.kind {
-        Kind::Num { var, default, min, max, .. } => Some(((number_now(var, default) - min) / (max - min)).clamp(0.0, 1.0)),
-        _ => None,
-    }
-}
-
-/// Whether a value differs from what this start had.
-fn altered(item: &Item) -> bool {
-    match item.kind {
-        Kind::Num { var, .. } => crate::live::number(var).is_some(),
-        Kind::Tog { var, .. } => crate::live::switch(var).is_some(),
-        Kind::Pass { group, .. } => crate::live::switch(group.name()).is_some(),
-        Kind::Textures => TEXTURES_NEXT.load(Relaxed) != u32::MAX && textures_next() != textures_now(),
-        Kind::Detail => detail_next() != detail_now(),
-        Kind::Profile => profile_next() != profile_now(),
-        Kind::Preset => profile_next() != profile_now() || detail_next() != detail_now() || textures_next() != textures_now(),
-        Kind::RayTracing => ray_tracing_next() != ray_tracing_now(),
-        _ => false,
-    }
-}
-
-/// Writes what is set for the next start into `VICTORY_MENU_FILE` (a batch
-/// file of `set NAME=value` lines the launcher calls after its own
-/// settings), keeping the lines it does not know; what to say about it.
-fn save() -> String {
-    let Some(file) = std::env::var_os("VICTORY_MENU_FILE") else {
-        return "Sem arquivo (VICTORY_MENU_FILE).".into();
-    };
-    let mut ours: Vec<(String, String)> = Vec::new();
-    let mut put = |name: &str, value: String| ours.push((name.to_string(), value));
-    let (started, frames, _) = crate::streamline::frames_now();
-    if started {
-        put("VICTORY_FRAMEGEN", "1".into());
-        put("VICTORY_FRAMEGEN_X", frames.to_string());
-    } else {
-        put("VICTORY_FRAMEGEN", u8::from(framegen_next()).to_string());
-        put("VICTORY_FRAMEGEN_X", if framegen_next() { "1".into() } else { "0".into() });
-    }
-    if crate::streamline::dlss() {
-        put("VICTORY_DLSS_PRESET", crate::streamline::dlss_preset_name(crate::streamline::dlss_preset()).to_string());
-    }
-    put("VICTORY_FFX_SCALE", PROFILES[profile_next()].0.unwrap_or("").to_string());
-    put("VICTORY_BVH_BUILDER", u8::from(ray_tracing_next()).to_string());
-    put("VICTORY_TEXTURE_DROP", if textures_next() == 0 { String::new() } else { format!("{},1024", textures_next()) });
-    // (Only what the menu changed: a share of one's own in the settings stays.)
-    if DETAIL_NEXT.load(Relaxed) != u32::MAX {
-        put("VICTORY_TC_SET", with_detail(&detail_set(), DETAILS[detail_next()].0));
-    }
-    put(COUNTER, counter().to_string());
-    for page in PAGES {
-        for item in page.items {
-            match item.kind {
-                Kind::Num { var, .. } => {
-                    if let Some(v) = crate::live::number(var) {
-                        put(var, format!("{}", (v * 1000.0).round() / 1000.0));
-                    }
-                }
-                Kind::Tog { var, .. } => {
-                    if let Some(v) = crate::live::switch(var) {
-                        put(var, u8::from(v).to_string());
-                    }
-                }
-                _ => {}
+/// The first window of ours that is shown (a pad's press may come without
+/// the focus).
+fn shown_window() -> HWND {
+    unsafe extern "system" fn look(window: HWND, found: LPARAM) -> BOOL {
+        let mut process = 0;
+        // SAFETY: plain queries; `found` is the caller's.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut process);
+            if process != std::process::id() || IsWindowVisible(window) == 0 {
+                return 1;
             }
+            *(found as *mut HWND) = window;
         }
+        0
     }
-    // The passes: the list of shaders left out, as this start's, with the
-    // menu's passes put in or taken out.
-    if [Pass::Clouds, Pass::Blur].iter().any(|p| crate::live::switch(p.name()).is_some()) {
-        let now = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        let mut list: Vec<String> = now.split(',').map(str::trim).filter(|h| h.len() == 16).map(str::to_string).collect();
-        for pass in [Pass::Clouds, Pass::Blur] {
-            if let Some(on) = crate::live::switch(pass.name()) {
-                list.retain(|h| !pass.hashes().contains(&h.as_str()));
-                if !on {
-                    list.extend(pass.hashes().iter().map(|h| h.to_string()));
-                }
-            }
-        }
-        put("VICTORY_SKIP_PIPELINES", if list.is_empty() { "none".into() } else { list.join(",") });
-    }
-    let before = std::fs::read_to_string(&file).unwrap_or_default();
-    let known = |line: &str| {
-        let rest = line.trim().strip_prefix("set ").or_else(|| line.trim().strip_prefix("SET "))?;
-        let name = rest.split('=').next()?.trim().trim_matches('"').to_string();
-        ours.iter().any(|(n, _)| *n == name).then_some(())
-    };
-    let mut lines: Vec<String> =
-        before.lines().filter(|l| known(l).is_none() && !l.starts_with("rem Salvo") && !l.starts_with("rem Perfil")).map(str::to_string).collect();
-    lines.retain(|l| !l.trim().is_empty());
-    lines.insert(0, "rem Salvo pelo menu do VIctory; aplicado depois do config.cmd".into());
-    lines.extend(ours.iter().map(|(n, v)| format!("set {n}={v}")));
-    match std::fs::write(&file, lines.join("\r\n") + "\r\n") {
-        Ok(()) => {
-            tracing::info!(file = %std::path::Path::new(&file).display(), "the settings menu: saved");
-            "Salvo para o próximo início.".into()
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "the settings menu: not saved");
-            "Erro ao salvar.".into()
-        }
-    }
+    let mut found: HWND = std::ptr::null_mut();
+    // SAFETY: called back within the call, with room for the answer.
+    unsafe { EnumWindows(Some(look), (&raw mut found) as LPARAM) };
+    found
 }
 
-/// Keys the menu reads, and what they ask for: W/S/A/D, E and Q, the arrows,
-/// Enter, Backspace, Esc, F1.
-const KEYS: [(u16, Press); 13] = [
+/// Keys the menu reads, and what they ask for.
+const KEYS: [(u16, Press); 18] = [
     (VK_F1, Press::Toggle),
+    (VK_F3, Press::Level),
     (b'W' as u16, Press::Up),
     (b'S' as u16, Press::Down),
     (b'A' as u16, Press::Left),
     (b'D' as u16, Press::Right),
-    (b'E' as u16, Press::Use),
-    (b'Q' as u16, Press::Back),
+    (b'Q' as u16, Press::Before),
+    (b'E' as u16, Press::After),
+    (b'R' as u16, Press::Reopen),
     (VK_UP, Press::Up),
     (VK_DOWN, Press::Down),
     (VK_LEFT, Press::Left),
     (VK_RIGHT, Press::Right),
     (VK_RETURN, Press::Use),
-    (VK_ESCAPE, Press::Back),
+    (VK_SPACE, Press::Use),
+    (VK_ESCAPE, Press::Close),
+    (VK_DELETE, Press::Default),
+    (VK_BACK, Press::Default),
 ];
 
 /// A key held gives its press again: after this long, and then every so long.
@@ -893,57 +433,315 @@ fn again(p: Press) -> bool {
     matches!(p, Press::Up | Press::Down | Press::Left | Press::Right)
 }
 
-/// Reads the keys every 10 ms on a thread of its own, from the first present
-/// on: a frame of the title lasts 60 ms, and a short press would be missed.
-fn listen() {
+/// `VICTORY_PANEL` takes F3 for the panel of tests.
+fn panel_has_f3() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return super::panel::asked();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// Starts the menu's two threads, from the first present on. One reads the
+/// keys and the mouse every 10 ms (a frame of the title lasts 60 ms, and a
+/// short press would be missed) and writes what changed; the other paints.
+fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-menu-keys".into()).spawn(|| {
-            let mut since = [None::<Instant>; KEYS.len()];
-            let mut gone = [false; KEYS.len()];
-            loop {
-                std::thread::sleep(Duration::from_millis(10));
-                let mine = focused();
-                for (i, &(key, what)) in KEYS.iter().enumerate() {
-                    // SAFETY: a plain query.
-                    let now = mine && unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
-                    if !now {
-                        (since[i], gone[i]) = (None, false);
-                        continue;
-                    }
-                    match since[i] {
-                        None => {
-                            since[i] = Some(Instant::now());
-                            press(what);
-                        }
-                        Some(at) if again(what) && open() => {
-                            let wait = if gone[i] { AGAIN.1 } else { AGAIN.0 };
-                            if at.elapsed() >= wait {
-                                since[i] = Some(Instant::now());
-                                gone[i] = true;
-                                press(what);
-                            }
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-        });
+        grade::refresh();
+        let _ = std::thread::Builder::new().name("victory-menu-keys".into()).spawn(listen);
+        let _ = std::thread::Builder::new().name("victory-menu-paint".into()).spawn(painting);
     });
 }
 
-/// A pad's raw buttons (XInput's bits), from the thread that reads the pads;
-/// whether the title's pad must look idle: while the menu is shown, the
-/// buttons that open it are held, or the buttons that closed it still are.
-pub(crate) fn pad(buttons: u16) -> bool {
-    const UP: u16 = 1;
-    const DOWN: u16 = 2;
-    const LEFT: u16 = 4;
-    const RIGHT: u16 = 8;
-    const LB: u16 = 0x100;
-    const RB: u16 = 0x200;
-    const A: u16 = 0x1000;
-    const B: u16 = 0x2000;
+fn listen() {
+    let mut since = [None::<Instant>; KEYS.len()];
+    let mut gone = [false; KEYS.len()];
+    let mut mouse = Mouse::default();
+    #[cfg(feature = "diagnostics")]
+    let mut script_mouse = Mouse::default();
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+        let mine = focused();
+        for (i, &(key, what)) in KEYS.iter().enumerate() {
+            // SAFETY: a plain query.
+            let now = mine && unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+            if !now {
+                (since[i], gone[i]) = (None, false);
+                continue;
+            }
+            match since[i] {
+                None => {
+                    since[i] = Some(Instant::now());
+                    if what != Press::Level || !panel_has_f3() {
+                        press(what, false);
+                    }
+                }
+                Some(at) if again(what) && open() => {
+                    let wait = if gone[i] { AGAIN.1 } else { AGAIN.0 };
+                    if at.elapsed() >= wait {
+                        since[i] = Some(Instant::now());
+                        gone[i] = true;
+                        press(what, false);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        if mine && open() {
+            mouse.look();
+        } else {
+            mouse = Mouse::default();
+        }
+        #[cfg(feature = "diagnostics")]
+        scripted(&mut script_mouse);
+        if store::tick() {
+            state().changed = true;
+        }
+    }
+}
+
+/// What an entry of a script does: a press, the pointer put at a place of the
+/// picture (at 1080 lines) or a button of it pressed there (the left, the
+/// right), its wheel turned (up, down), a pad's buttons pressed and let go.
+#[cfg(any(feature = "diagnostics", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    Press(Press),
+    Point(i32, i32),
+    Click(usize),
+    Wheel(bool),
+    Pad(u16),
+}
+
+/// Diagnostics: `VICTORY_MENU_KEYS=<s>:<key>[,<s>:<key>..]`: the menu is given
+/// each key (`f1`, `f3`, `w`, `s`, `a`, `d`, `q`, `e`, `r`, `enter`, `del`,
+/// `esc`) that many seconds after the world came on the screen, for a run
+/// without hands and without the focus. The mouse (`600x300`, `click`,
+/// `rclick`, `wheelup`, `wheeldown`) and a pad (`pad-a`, `pad-lb`,
+/// `pad-down`.., `pad-menu`: the three that open the menu) too.
+#[cfg(feature = "diagnostics")]
+fn scripted(mouse: &mut Mouse) {
+    static ASKED: OnceLock<Vec<(f32, Step)>> = OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("VICTORY_MENU_KEYS").map_or_else(|_| Vec::new(), |t| script(&t)));
+    let Some(&(at, what)) = asked.get(NEXT.load(Relaxed)) else { return };
+    if !in_world() || SINCE.get_or_init(Instant::now).elapsed().as_secs_f32() < at {
+        return;
+    }
+    NEXT.fetch_add(1, Relaxed);
+    match what {
+        Step::Press(what) => press(what, false),
+        Step::Point(x, y) => {
+            let k = screen().1 as f32 / 1080.0;
+            mouse.act((((x as f32 - PANEL_X) * k) as i32, ((y as f32 - PANEL_Y) * k) as i32), [false; 2]);
+        }
+        Step::Click(button) => {
+            if let Some(at) = mouse.at {
+                mouse.act(at, std::array::from_fn(|i| i == button));
+                mouse.act(at, [false; 2]);
+            }
+        }
+        Step::Wheel(up) => {
+            wheel(if up { WHEEL } else { -WHEEL });
+        }
+        Step::Pad(buttons) => {
+            // (The last of the pads: a real one is the first.)
+            pad(PADS - 1, buttons);
+            pad(PADS - 1, 0);
+        }
+    }
+    let s = state();
+    let chosen = PAGES[s.page].items[s.rows[s.page]].label;
+    tracing::info!(?what, open = open(), page = PAGES[s.page].title, chosen, pad = s.pad, "a key of the run's script (VICTORY_MENU_KEYS)");
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+fn script(text: &str) -> Vec<(f32, Step)> {
+    let one = |t: &str| {
+        let (at, key) = t.split_once(':')?;
+        let what = match key.trim().to_ascii_lowercase().as_str() {
+            "f1" => Step::Press(Press::Toggle),
+            "f3" => Step::Press(Press::Level),
+            "w" => Step::Press(Press::Up),
+            "s" => Step::Press(Press::Down),
+            "a" => Step::Press(Press::Left),
+            "d" => Step::Press(Press::Right),
+            "q" => Step::Press(Press::Before),
+            "e" => Step::Press(Press::After),
+            "r" => Step::Press(Press::Reopen),
+            "enter" => Step::Press(Press::Use),
+            "del" => Step::Press(Press::Default),
+            "esc" => Step::Press(Press::Close),
+            "click" => Step::Click(0),
+            "rclick" => Step::Click(1),
+            "wheelup" => Step::Wheel(true),
+            "wheeldown" => Step::Wheel(false),
+            "pad-menu" => Step::Pad(PAD_MENU),
+            k if k.starts_with("pad-") => Step::Pad(PAD_TABLE.iter().find(|(name, ..)| *name == &k[4..])?.1),
+            k => {
+                let (x, y) = k.split_once('x')?;
+                Step::Point(x.parse().ok()?, y.parse().ok()?)
+            }
+        };
+        Some((at.trim().parse::<f32>().ok().filter(|s| *s >= 0.0)?, what))
+    };
+    text.split(',').filter_map(one).collect()
+}
+
+/// The mouse: where it was and whether its buttons were down.
+#[derive(Default)]
+struct Mouse {
+    at: Option<(i32, i32)>,
+    down: [bool; 2],
+}
+
+impl Mouse {
+    /// Where the pointer is in the panel's pixels.
+    fn place() -> Option<(i32, i32)> {
+        let mut p = POINT { x: 0, y: 0 };
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut origin = windows::Win32::Foundation::POINT::default();
+        // SAFETY: plain queries of the window in front; room for the answers.
+        unsafe {
+            let window = GetForegroundWindow();
+            if GetCursorPos(&mut p) == 0 || GetClientRect(window, &mut r) == 0 {
+                return None;
+            }
+            if !ClientToScreen(windows::Win32::Foundation::HWND(window), &mut origin).as_bool() {
+                return None;
+            }
+        }
+        let (w, h) = screen();
+        if r.right <= 0 || r.bottom <= 0 || w == 0 {
+            return None;
+        }
+        // (The window shows the picture stretched to its size.)
+        let x = (p.x - origin.x) as f32 * w as f32 / r.right as f32;
+        let y = (p.y - origin.y) as f32 * h as f32 / r.bottom as f32;
+        let k = h as f32 / 1080.0;
+        Some((x as i32 - (PANEL_X * k) as i32, y as i32 - (PANEL_Y * k) as i32))
+    }
+
+    fn look(&mut self) {
+        let Some(at) = Self::place() else { return };
+        // SAFETY: plain queries.
+        let down = [VK_LBUTTON, VK_RBUTTON].map(|b| unsafe { GetAsyncKeyState(i32::from(b)) } < 0);
+        self.act(at, down);
+    }
+
+    /// The pointer is at `at` (the panel's pixels), its buttons are `down`.
+    fn act(&mut self, at: (i32, i32), down: [bool; 2]) {
+        let seen = self.at.is_some();
+        let moved = self.at.is_some_and(|was| was != at);
+        self.at = Some(at);
+        // (Buttons held as the menu is shown, or as a press brings our window
+        // to the front, are no click on it.)
+        let clicked: [bool; 2] = std::array::from_fn(|i| seen && down[i] && !self.down[i]);
+        self.down = down;
+        if !moved && !clicked[0] && !clicked[1] {
+            return;
+        }
+        let mut s = state();
+        let inside = |b: &[i32; 4]| at.0 >= b[0] && at.1 >= b[1] && at.0 < b[2] && at.1 < b[3];
+        let Some(on) = s.hits.iter().rev().find(|(b, _)| inside(b)).map(|(_, c)| *c) else { return };
+        if let Click::Row(r) | Click::Less(r) | Click::More(r) = on {
+            let page = s.page;
+            if s.rows[page] != r {
+                s.rows[page] = r;
+                s.note.clear();
+                (s.changed, s.pad) = (true, false);
+            }
+        }
+        if clicked[0] && let Click::Page(p) = on {
+            s.go(p);
+            s.changed = true;
+        }
+        drop(s);
+        let what = match on {
+            Click::Row(r) if clicked[0] => Some(if row_turns(r) { Press::Right } else { Press::Use }),
+            Click::Less(_) if clicked[0] => Some(Press::Left),
+            Click::More(_) if clicked[0] => Some(Press::Right),
+            Click::Reopen if clicked[0] => Some(Press::Reopen),
+            Click::Row(_) | Click::Less(_) | Click::More(_) if clicked[1] => Some(Press::Default),
+            _ => None,
+        };
+        if let Some(what) = what {
+            press(what, false);
+        }
+    }
+}
+
+/// A notch of the wheel (`WHEEL_DELTA`).
+const WHEEL: i32 = 120;
+
+/// The wheel was turned by `by` over our window (`victory_hle`'s window
+/// procedure): a row up or down for each notch. Whether it was the menu's.
+pub(crate) fn wheel(by: i32) -> bool {
+    static TURNED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    if !open() {
+        TURNED.store(0, Relaxed);
+        return false;
+    }
+    let all = TURNED.load(Relaxed) + by;
+    TURNED.store(all % WHEEL, Relaxed);
+    for _ in 0..(all / WHEEL).abs().min(8) {
+        press(if all > 0 { Press::Up } else { Press::Down }, false);
+    }
+    true
+}
+
+/// Whether the row `r` of the page shown goes from value to value.
+fn row_turns(r: usize) -> bool {
+    let page = state().page;
+    PAGES[page].items.get(r).is_some_and(items::turns)
+}
+
+/// How many pads there may be.
+const PADS: usize = 4;
+const LB: u16 = 0x100;
+const RB: u16 = 0x200;
+/// What opens and closes the menu: LB, RB and the d-pad down together.
+const PAD_MENU: u16 = LB | RB | 2;
+/// A pad's buttons (XInput's bits), and what they ask for.
+const PAD_TABLE: [(&str, u16, Press); 10] = [
+    ("up", 1, Press::Up),
+    ("down", 2, Press::Down),
+    ("left", 4, Press::Left),
+    ("right", 8, Press::Right),
+    ("a", 0x1000, Press::Use),
+    ("b", 0x2000, Press::Close),
+    ("x", 0x4000, Press::Default),
+    ("y", 0x8000, Press::Reopen),
+    ("lb", LB, Press::Before),
+    ("rb", RB, Press::After),
+];
+
+/// The d-pad's buttons the left stick stands for while the menu is shown: the
+/// one it is pushed to most, past half the way (`x` and `y` as XInput has
+/// them).
+fn stick(x: i16, y: i16) -> u16 {
+    let (x, y) = (i32::from(x), i32::from(y));
+    if x.abs().max(y.abs()) < 16384 {
+        0
+    } else if y.abs() >= x.abs() {
+        if y > 0 { 1 } else { 2 }
+    } else if x < 0 {
+        4
+    } else {
+        8
+    }
+}
+
+/// The pad `slot`'s raw buttons and left stick, as [`pad`].
+pub(crate) fn pad_and_stick(slot: usize, buttons: u16, x: i16, y: i16) -> bool {
+    pad(slot, if open() { buttons | stick(x, y) } else { buttons })
+}
+
+/// The pad `slot`'s raw buttons (XInput's bits), from the thread that reads
+/// the pads; whether the title's pad must look idle: while the menu is shown,
+/// the buttons that open it are held, or the buttons that closed it still are.
+pub(crate) fn pad(slot: usize, buttons: u16) -> bool {
     struct Was {
         buttons: u16,
         since: Option<Instant>,
@@ -951,31 +749,35 @@ pub(crate) fn pad(buttons: u16) -> bool {
         chord: bool,
         blocked: bool,
     }
-    static WAS: Mutex<Was> = Mutex::new(Was { buttons: 0, since: None, repeated: false, chord: false, blocked: false });
-    if !on() {
+    // (Each has its own: of two that are read by turns the one at rest would
+    // end and begin the other's presses.)
+    static WAS: [Mutex<Was>; PADS] =
+        [const { Mutex::new(Was { buttons: 0, since: None, repeated: false, chord: false, blocked: false }) }; PADS];
+    if !on() || slot >= PADS {
         return false;
     }
-    let mut was = WAS.lock().unwrap_or_else(|e| e.into_inner());
-    let chord = buttons & (LB | RB | DOWN) == LB | RB | DOWN;
+    let mut was = WAS[slot].lock().unwrap_or_else(|e| e.into_inner());
+    let chord = buttons & PAD_MENU == PAD_MENU;
     let opened = open();
     if chord && !was.chord {
-        press(Press::Toggle);
+        press(Press::Toggle, true);
         was.blocked = true;
     }
     was.chord = chord;
     let new = buttons & !was.buttons;
+    // (Both held is the way to the chord: not a page on and back.)
+    let both = buttons & (LB | RB) == LB | RB;
     if opened && !chord {
-        let table = [(UP, Press::Up), (DOWN, Press::Down), (LEFT, Press::Left), (RIGHT, Press::Right), (A, Press::Use), (B, Press::Back)];
-        for (bit, what) in table {
-            if new & bit != 0 {
-                press(what);
+        for (_, bit, what) in PAD_TABLE {
+            if new & bit != 0 && !(both && bit & (LB | RB) != 0) {
+                press(what, true);
                 (was.since, was.repeated) = (Some(Instant::now()), false);
             }
         }
-        if let Some((bit, what)) = table.iter().copied().find(|(bit, what)| buttons & bit != 0 && again(*what)) {
+        if let Some((_, bit, what)) = PAD_TABLE.iter().copied().find(|(_, bit, what)| buttons & bit != 0 && again(*what)) {
             let wait = if was.repeated { AGAIN.1 } else { AGAIN.0 };
             if was.buttons & bit != 0 && was.since.is_some_and(|at| at.elapsed() >= wait) {
-                press(what);
+                press(what, true);
                 (was.since, was.repeated) = (Some(Instant::now()), true);
             }
         }
@@ -994,124 +796,238 @@ const SLATE: [u8; 3] = [31, 32, 43];
 const WHITE: [u8; 3] = [255, 255, 255];
 const DARK: [u8; 3] = [24, 25, 34];
 const MIST: [u8; 3] = [178, 180, 196];
-const PEACH: [u8; 3] = [255, 180, 128];
+const SOFT: [u8; 3] = [214, 216, 226];
+const FAINT: [u8; 3] = [120, 123, 140];
+const AMBER: [u8; 3] = [221, 183, 98];
+const GREEN: [u8; 3] = [150, 194, 151];
 
 /// The panel's width and its place at 1080 lines.
-const PANEL_W: i32 = 520;
-const PANEL_X: i32 = 72;
-const PANEL_Y: i32 = 122;
-/// Rows on a screen before it scrolls.
-const VISIBLE: usize = 9;
+const PANEL_W: f32 = 664.0;
+const PANEL_X: f32 = 44.0;
+const PANEL_Y: f32 = 60.0;
+const PAD: f32 = 34.0;
+const HEAD_H: f32 = 128.0;
+const ROW_H: f32 = 44.0;
+const SECTION_H: f32 = 40.0;
+/// The most the rows take before they scroll.
+const ROWS_H: f32 = 620.0;
+const LEAN: f32 = 20.0;
 
-/// The menu's picture for a screen that high.
-fn paint(writer: &mut menu_ui::Writer, height: u32, title_fps: f64) -> menu_ui::Canvas {
+fn tall(it: &Item) -> f32 {
+    if matches!(it.kind, Kind::Head) { SECTION_H } else { ROW_H }
+}
+
+/// The rows of a page that are on it now, and those of them that fit with
+/// `chosen` among them: the first and one past the last.
+fn window(list: &[usize], page: usize, chosen: usize) -> (usize, usize) {
+    let items = PAGES[page].items;
+    let at = list.iter().position(|&r| r == chosen).unwrap_or(0);
+    let end = |from: usize| {
+        let mut used = 0.0;
+        let mut to = from;
+        while to < list.len() && used + tall(&items[list[to]]) <= ROWS_H {
+            used += tall(&items[list[to]]);
+            to += 1;
+        }
+        to
+    };
+    // (With a row more than the chosen one in sight.)
+    let want = (at + 1).min(list.len() - 1);
+    let mut first = 0;
+    while end(first) <= want {
+        first += 1;
+    }
+    (first, end(first))
+}
+
+/// The menu's picture for a screen that high, and what can be clicked on it.
+fn paint(writer: &mut menu_ui::Writer, height: u32) -> (menu_ui::Canvas, Vec<([i32; 4], Click)>) {
     use menu_ui::Face;
     let k = height as f32 / 1080.0;
     let px = |v: f32| (v * k).round() as i32;
-    let s = state();
-    let page = s.page.map(|p| &PAGES[p]);
-    let (n, chosen) = match page {
-        Some(p) => (p.items.len(), s.item),
-        None => (ROOT_ROWS, s.root),
+    let (page, chosen, note, pad) = {
+        let mut s = state();
+        (s.page, s.row().unwrap_or(0), s.note.clone(), s.pad)
     };
-    let first = chosen.saturating_sub(VISIBLE - 1).min(n.saturating_sub(VISIBLE));
-    let shown = n.min(VISIBLE);
-    let (w, row_h, head_h, foot_h) = (px(PANEL_W as f32), px(54.0), px(110.0), px(182.0));
-    let slant = px(20.0);
-    let body_h = row_h * shown as i32;
-    let h = head_h + body_h + foot_h;
+    let items_of = PAGES[page].items;
+    let list: Vec<usize> = (0..items_of.len()).filter(|&i| items::visible(&items_of[i])).collect();
+    let (first, end) = window(&list, page, chosen);
+    let body: f32 = list[first..end].iter().map(|&r| tall(&items_of[r])).sum();
+    let waits = items::waiting();
+    let foot = if waits > 0 { 234.0 } else { 184.0 };
+    let (w, h) = (px(PANEL_W), px(HEAD_H + body + foot));
     let mut c = menu_ui::Canvas::new(w as usize, h as usize);
-    c.slanted((0, w), (slant as f32, 0.0), (h as f32, (h - slant) as f32), SLATE, 0.985);
+    let mut hits = Vec::new();
+    c.slanted((0, w), (LEAN * k, 0.0), (h as f32, h as f32 - LEAN * k), SLATE, 0.99);
+    let side = px(PAD);
 
-    // The heading: the screen's name and where the list is.
-    let title = page.map_or("VICTORY", |p| p.title).to_uppercase();
-    writer.text(&mut c, (px(34.0), px(34.0)), Face::Head, px(58.0), WHITE, 1.0, &title);
-    writer.right(&mut c, (w - px(34.0), px(62.0)), Face::Head, px(26.0), MIST, 1.0, &format!("{} / {}", chosen + 1, n));
+    // The name.
+    let wide = writer.text(&mut c, (side, px(24.0)), Face::Head, px(33.0), WHITE, 1.0, "WELCOME TO ");
+    writer.text(&mut c, (side + wide, px(24.0)), Face::Head, px(33.0), AMBER, 1.0, "VICE");
 
-    for i in 0..shown {
-        let at = first + i;
-        let y = head_h + row_h * i as i32;
-        let sel = at == chosen;
+    // The pages.
+    let mid = px(88.0);
+    let caps = if pad { ["LB", "RB"] } else { ["Q", "E"] };
+    let mut x = side + cap(&mut c, writer, (side, mid), k, caps[0]) + px(12.0);
+    for (i, p) in PAGES.iter().enumerate() {
+        let name = p.title.to_uppercase();
+        let size = px(23.0);
+        let wide = writer.width(Face::Head, size, &name);
+        let b = [x - px(7.0), mid - px(18.0), x + wide + px(13.0), mid + px(18.0)];
+        if i == page {
+            c.slab((b[0], b[1]), (b[2], b[3]), px(7.0), WHITE, 1.0);
+        }
+        writer.text(&mut c, (x, mid - px(14.0)), Face::Head, size, if i == page { DARK } else { MIST }, 1.0, &name);
+        hits.push((b, Click::Page(i)));
+        x += wide + px(19.0);
+    }
+    let last = cap_width(writer, k, caps[1]);
+    cap(&mut c, writer, (w - side - last, mid), k, caps[1]);
+
+    // The rows.
+    let mut y = px(HEAD_H);
+    for &r in &list[first..end] {
+        let it = &items_of[r];
+        let row_h = px(tall(it));
+        if matches!(it.kind, Kind::Head) {
+            writer.text(&mut c, (side, y + px(10.0)), Face::Head, px(20.0), MIST, 1.0, &it.label.to_uppercase());
+            c.rect((side, y + row_h - 1), (w - side, y + row_h), WHITE, 0.24);
+            y += row_h;
+            continue;
+        }
+        let sel = r == chosen;
         if sel {
             c.chosen((px(12.0), y), (w - px(12.0), y + row_h));
         } else {
-            c.rect((px(34.0), y + row_h - 1), (w - px(34.0), y + row_h), WHITE, 0.09);
+            c.rect((side, y + row_h - 1), (w - side, y + row_h), WHITE, 0.09);
+        }
+        let changed = items::altered(it);
+        if changed {
+            c.rect((px(12.0), y), (px(17.0), y + row_h - 1), AMBER, 1.0);
         }
         let ink = if sel { DARK } else { WHITE };
-        let (label, icon, item) = match page {
-            Some(p) => (p.items[at].label, None, Some(&p.items[at])),
-            None if at < PAGES.len() => (PAGES[at].title, Some(PAGES[at].icon), None),
-            None => (ROOT_EXTRA[at - PAGES.len()].label, None, Some(&ROOT_EXTRA[at - PAGES.len()])),
-        };
-        let text_y = y + (row_h - px(36.0)) / 2;
-        let left = match icon {
-            Some(ch) => {
-                let t: String = ch.to_string();
-                writer.text(&mut c, (px(34.0), y + (row_h - px(27.0)) / 2), Face::Icon, px(26.0), ink, 1.0, &t);
-                px(78.0)
-            }
-            None => px(34.0),
-        };
-        writer.text(&mut c, (left, text_y), Face::Body, px(27.0), ink, 1.0, label);
-        if let Some(item) = item.filter(|it| !matches!(it.kind, Kind::Save | Kind::Close)) {
-            let v = value(item);
-            let colour = if sel { WHITE } else if altered(item) { PEACH } else { MIST };
-            let mut right = w - px(34.0);
-            writer.right(&mut c, (right, text_y), Face::Body, px(25.0), colour, 1.0, &v);
-            if let Some(t) = along(item) {
-                let used = writer.width(Face::Body, px(25.0), "100%").max(writer.width(Face::Body, px(25.0), &v));
-                right -= used + px(14.0);
-                let (bx, by) = (right - px(112.0), y + row_h / 2 - px(3.0));
-                // (On the chosen row the bar lies over the grey end.)
-                c.rect((bx, by), (right, by + px(6.0)), WHITE, 0.26);
-                c.rect((bx, by), (bx + (px(112.0) as f32 * t) as i32, by + px(6.0)), WHITE, 1.0);
-            }
-            if sel && item.later {
-                // Said in the foot.
-            }
+        let text_y = y + (row_h - px(32.0)) / 2;
+        let mut left = side;
+        if it.icon != '\0' {
+            writer.text(&mut c, (left, y + (row_h - px(23.0)) / 2), Face::Icon, px(22.0), ink, 1.0, &it.icon.to_string());
+            left += px(38.0);
         }
-        if n > VISIBLE {
-            // Where the list is.
-            let track = (head_h, head_h + body_h);
-            let len = (body_h as usize * VISIBLE / n) as i32;
-            let top = track.0 + ((body_h - len) as usize * first / (n - VISIBLE).max(1)) as i32;
-            c.rect((w - px(9.0), track.0), (w - px(5.0), track.1), WHITE, 0.10);
-            c.rect((w - px(9.0), top), (w - px(5.0), top + len), WHITE, 0.55);
+        left += writer.text(&mut c, (left, text_y), Face::Body, px(24.0), ink, 1.0, &items::label(it));
+        if it.later {
+            let shade = if sel { [110, 112, 125] } else { FAINT };
+            writer.text(&mut c, (left + px(11.0), y + (row_h - px(15.0)) / 2), Face::Icon, px(14.0), shade, 1.0, "\u{E72C}");
         }
+        let value = items::value(it);
+        let colour = if sel { WHITE } else if changed { AMBER } else { MIST };
+        let mut right = w - side;
+        hits.push(([px(12.0), y, w - px(12.0), y + row_h], Click::Row(r)));
+        let arrows = sel && items::turns(it);
+        let arrow_y = y + (row_h - px(14.0)) / 2;
+        if arrows {
+            writer.right(&mut c, (right, arrow_y), Face::Icon, px(13.0), WHITE, 1.0, "\u{E76C}");
+            hits.push(([right - px(24.0), y, w - px(12.0), y + row_h], Click::More(r)));
+            right -= px(22.0);
+        }
+        writer.right(&mut c, (right, text_y + px(1.0)), Face::Body, px(22.0), colour, 1.0, &value);
+        right -= writer.width(Face::Body, px(22.0), &value);
+        if arrows {
+            right -= px(9.0);
+            writer.right(&mut c, (right, arrow_y), Face::Icon, px(13.0), WHITE, 1.0, "\u{E76B}");
+            hits.push(([right - px(20.0), y, right + px(6.0), y + row_h], Click::Less(r)));
+        }
+        if let Some(t) = items::along(it) {
+            let (bx, by) = (w - side - px(252.0), y + row_h / 2 - px(3.0));
+            c.rect((bx, by), (bx + px(112.0), by + px(6.0)), WHITE, 0.26);
+            c.rect((bx, by), (bx + (px(112.0) as f32 * t) as i32, by + px(6.0)), WHITE, 1.0);
+        }
+        let cost = items::cost(it);
+        if !cost.is_empty() {
+            let colour = match (cost.starts_with('-'), sel) {
+                (true, false) => GREEN,
+                (true, true) => [206, 235, 207],
+                (false, false) => AMBER,
+                (false, true) => [250, 222, 160],
+            };
+            writer.right(&mut c, (w - side - px(150.0), y + (row_h - px(24.0)) / 2), Face::Head, px(19.0), colour, 1.0, cost);
+        }
+        y += row_h;
+    }
+    if end - first < list.len() {
+        // Where the list is.
+        let all: f32 = list.iter().map(|&r| tall(&items_of[r])).sum();
+        let above: f32 = list[..first].iter().map(|&r| tall(&items_of[r])).sum();
+        let (top, len) = (px(HEAD_H), px(body));
+        let part = |v: f32| (len as f32 * v / all) as i32;
+        c.rect((w - px(10.0), top), (w - px(6.0), top + len), WHITE, 0.10);
+        c.rect((w - px(10.0), top + part(above)), (w - px(6.0), top + part(above + body)), WHITE, 0.55);
     }
 
-    // The foot: what the row is for, and the buttons.
-    let help = match page {
-        Some(p) => p.items[chosen].help,
-        None if chosen < PAGES.len() => PAGES[chosen].help,
-        None => ROOT_EXTRA[chosen - PAGES.len()].help,
-    };
-    let later = matches!(page, Some(p) if p.items[chosen].later);
-    let fy = head_h + body_h + px(16.0);
-    let mut used = writer.paragraph(&mut c, (px(34.0), fy), w - px(68.0), Face::Body, px(22.0), px(28.0), [214, 216, 226], help);
-    if later {
-        used += writer.paragraph(&mut c, (px(34.0), fy + used), w - px(68.0), Face::Body, px(22.0), px(28.0), PEACH, "Vale ao reabrir o jogo.");
-    }
-    let _ = used;
-    if !s.note.is_empty() {
-        let note = s.note.clone();
-        writer.text(&mut c, (px(34.0), fy + px(62.0)), Face::Body, px(22.0), PEACH, 1.0, &note);
-    }
-    let _ = title_fps;
-    let keys: [(&[&str], &str); 4] = [(&["W", "S"], "Escolher"), (&["A", "D"], "Mudar"), (&["E"], "Usar"), (&["Q"], "Voltar")];
-    let mut x = px(34.0);
-    let ky = h - slant - px(30.0);
-    for (caps, what) in keys {
-        x += writer.text(&mut c, (x, ky), Face::Head, px(22.0), WHITE, 1.0, &what.to_uppercase()) + px(6.0);
-        for cap in caps {
-            disc(&mut c, (x, ky + px(1.0)), (px(24.0), px(24.0)), WHITE);
-            let inner = writer.width(Face::Head, px(17.0), cap);
-            writer.text(&mut c, (x + (px(24.0) - inner) / 2, ky + px(3.0)), Face::Head, px(17.0), DARK, 1.0, cap);
-            x += px(26.0);
+    // The foot: what the row is for, what waits, and the buttons.
+    let it = &items_of[chosen.min(items_of.len() - 1)];
+    let fy = px(HEAD_H + body + 16.0);
+    let width = w - 2 * side;
+    if note.is_empty() {
+        let used = writer.paragraph(&mut c, (side, fy), width, Face::Body, px(20.0), px(26.0), SOFT, it.help);
+        let second = if it.measured.is_empty() { "" } else { it.measured };
+        if !second.is_empty() {
+            writer.text(&mut c, (side, fy + used), Face::Body, px(20.0), GREEN, 1.0, second);
+        } else if it.later {
+            writer.text(&mut c, (side, fy + used), Face::Body, px(20.0), MIST, 1.0, "Vale ao reabrir o jogo.");
         }
-        x += px(10.0);
+    } else {
+        writer.paragraph(&mut c, (side, fy), width, Face::Body, px(20.0), px(26.0), AMBER, &note);
     }
-    c
+    if waits > 0 {
+        let by = h - px(126.0);
+        c.rect((0, by), (w, by + px(48.0)), DARK, 1.0);
+        c.rect((0, by), (px(5.0), by + px(48.0)), AMBER, 1.0);
+        let text = if waits == 1 { "1 mudança vale ao reabrir o jogo".to_string() } else { format!("{waits} mudanças valem ao reabrir o jogo") };
+        writer.text(&mut c, (side, by + px(10.0)), Face::Body, px(20.0), AMBER, 1.0, &text);
+        let name = if pad { "Y" } else { "R" };
+        let wide = cap_width(writer, k, name);
+        cap(&mut c, writer, (w - side - wide, by + px(24.0)), k, name);
+        writer.right(&mut c, (w - side - wide - px(10.0), by + px(11.0)), Face::Head, px(21.0), WHITE, 1.0, "REABRIR AGORA");
+        hits.push(([w / 2 + px(60.0), by, w, by + px(48.0)], Click::Reopen));
+    }
+    let (said, shade) = match store::said() {
+        Some(true) => ("salvo", GREEN),
+        Some(false) => ("não salvou", AMBER),
+        None => ("", MIST),
+    };
+    let ky = h - px(46.0);
+    if !said.is_empty() {
+        writer.right(&mut c, (w - side, ky - px(13.0)), Face::Body, px(19.0), shade, 1.0, said);
+    }
+    let keys: [(&str, &[&str]); 4] = if pad {
+        [("ESCOLHER", &["D-PAD"]), ("USAR", &["A"]), ("PADRÃO", &["X"]), ("FECHAR", &["B"])]
+    } else {
+        [("ESCOLHER", &["W", "S"]), ("MUDAR", &["A", "D"]), ("PADRÃO", &["DEL"]), ("FECHAR", &["F1"])]
+    };
+    let mut x = side;
+    for (what, caps) in keys {
+        x += writer.text(&mut c, (x, ky - px(13.0)), Face::Head, px(21.0), WHITE, 1.0, what) + px(7.0);
+        for name in caps {
+            x += cap(&mut c, writer, (x, ky), k, name) + px(3.0);
+        }
+        x += px(13.0);
+    }
+    (c, hits)
+}
+
+/// How wide a key's cap is.
+fn cap_width(writer: &mut menu_ui::Writer, k: f32, name: &str) -> i32 {
+    let px = |v: f32| (v * k).round() as i32;
+    (writer.width(menu_ui::Face::Head, px(17.0), name) + px(12.0)).max(px(24.0))
+}
+
+/// A key's cap: its name on white, its left end at `x`, its middle at `mid`.
+fn cap(c: &mut menu_ui::Canvas, writer: &mut menu_ui::Writer, (x, mid): (i32, i32), k: f32, name: &str) -> i32 {
+    let px = |v: f32| (v * k).round() as i32;
+    let wide = cap_width(writer, k, name);
+    disc(c, (x, mid - px(12.0)), (wide, px(24.0)), WHITE);
+    let inner = writer.width(menu_ui::Face::Head, px(17.0), name);
+    writer.text(c, (x + (wide - inner) / 2, mid - px(10.0)), menu_ui::Face::Head, px(17.0), DARK, 1.0, name);
+    wide
 }
 
 /// A filled pill, smoothed.
@@ -1128,138 +1044,182 @@ fn disc(c: &mut menu_ui::Canvas, (x, y): (i32, i32), (w, h): (i32, i32), colour:
     }
 }
 
-/// The counter's picture: none for "nothing".
-fn paint_counter(writer: &mut menu_ui::Writer, height: u32, title_fps: f64) -> Option<menu_ui::Canvas> {
-    use menu_ui::Face;
-    let mode = counter();
-    if mode == 0 {
-        return None;
-    }
-    let k = height as f32 / 1080.0;
-    let px = |v: f32| (v * k).round() as i32;
-    let (w, h) = (px(260.0), px(64.0));
-    let mut c = menu_ui::Canvas::new(w as usize, h as usize);
-    let (big, small) = (format!("{title_fps:.0}"), format!("{:.1} ms", 1000.0 / title_fps.max(1.0)).replace('.', ","));
-    // A soft dark edge so it reads over a bright sky.
-    for (dx, dy) in [(0, 2), (1, 1), (-1, 1), (0, 0)] {
-        let shade = if (dx, dy) == (0, 0) { WHITE } else { [0, 0, 0] };
-        let a = if (dx, dy) == (0, 0) { 1.0 } else { 0.5 };
-        let used = writer.text(&mut c, (px(4.0) + dx, px(2.0) + dy), Face::Head, px(52.0), shade, a, &big);
-        if mode == 2 {
-            writer.text(&mut c, (px(4.0) + dx + used + px(12.0), px(25.0) + dy), Face::Head, px(24.0), shade, a, &small);
+// ---- the painting thread and the presenter ----
+
+/// The picture's size, as last presented: width and height.
+static SCREEN: AtomicU64 = AtomicU64::new(0);
+
+fn screen() -> (u32, u32) {
+    let s = SCREEN.load(Relaxed);
+    ((s >> 32) as u32, s as u32)
+}
+
+/// The pictures painted last, until the presenter takes them.
+#[derive(Default)]
+struct Pictures {
+    panel: Option<menu_ui::Canvas>,
+    hud: Option<menu_ui::Canvas>,
+}
+
+fn pictures() -> std::sync::MutexGuard<'static, Pictures> {
+    static PICTURES: Mutex<Pictures> = Mutex::new(Pictures { panel: None, hud: None });
+    PICTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Paints what is shown as it changes. (Not on the presenter's thread, which
+/// the title's frames wait for: a page takes some milliseconds.)
+fn painting() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: our own thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    let Some(mut writer) = menu_ui::Writer::new() else {
+        tracing::warn!("the settings menu cannot be written");
+        return;
+    };
+    let mut was_open = false;
+    let mut panel_of = (0, 0);
+    let mut hud_of = (0, (0, 0));
+    let mut hud_at = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(8));
+        let size = screen();
+        if size.1 == 0 {
+            continue;
+        }
+        let opened = open();
+        if opened {
+            let changed = std::mem::take(&mut state().changed);
+            // (Distances on the page of places change by themselves.)
+            let moving = state().page == PLACES && hud_at.elapsed() >= Duration::from_secs(1);
+            if changed || !was_open || panel_of != size || moving {
+                let (canvas, hits) = paint(&mut writer, size.1);
+                state().hits = hits;
+                pictures().panel = Some(canvas);
+                panel_of = size;
+            }
+        }
+        was_open = opened;
+        let level = hud::level();
+        if level == 0 {
+            hud_of.0 = 0;
+        } else if hud_of != (level, size) || hud::due(level, hud_at) || opened && state().page == OVERLAY {
+            if hud_of == (level, size) && !hud::due(level, hud_at) && hud_at.elapsed() < Duration::from_millis(120) {
+                continue;
+            }
+            let canvas = hud::paint(&mut writer, size.1, level, &hud::numbers(level));
+            pictures().hud = Some(canvas);
+            (hud_of, hud_at) = ((level, size), Instant::now());
         }
     }
-    Some(c)
+}
+
+/// The pages that are painted again by themselves.
+const PLACES: usize = 4;
+const OVERLAY: usize = 5;
+
+/// The frames held to the rate asked for.
+struct Pace {
+    next: Option<Instant>,
+}
+
+impl Pace {
+    fn wait(&mut self) {
+        let fps = items::LIMITS[items::limit()];
+        if fps <= 0.0 {
+            self.next = None;
+            return;
+        }
+        let step = Duration::from_secs_f32(1.0 / fps);
+        let now = Instant::now();
+        let Some(next) = self.next.filter(|n| now < *n + step) else {
+            // (Late by more than a frame: from here on.)
+            self.next = Some(now + step);
+            return;
+        };
+        if let Some(left) = next.checked_duration_since(now)
+            && left > Duration::from_micros(700)
+        {
+            std::thread::sleep(left - Duration::from_micros(600));
+        }
+        while Instant::now() < next {
+            std::hint::spin_loop();
+        }
+        self.next = Some(next + step);
+    }
 }
 
 /// The menu of a presenter.
 pub(super) struct Menu {
-    writer: Option<menu_ui::Writer>,
     panel: Option<menu_ui::Overlay>,
-    counter: Option<menu_ui::Overlay>,
+    hud: Option<menu_ui::Overlay>,
+    grade: grade::Grade,
+    pace: Pace,
     failed: bool,
-    /// The title's frame rate: presents counted since `since`, and the last
-    /// rate.
-    since: Instant,
-    presents: u32,
-    fps: f64,
-    /// What the panel and the counter were last painted from.
-    painted: (bool, u32, u64),
-    counted: (usize, u32, i64),
 }
 
 impl Menu {
     pub(super) fn new() -> Menu {
-        Menu {
-            writer: None,
-            panel: None,
-            counter: None,
-            failed: false,
-            since: Instant::now(),
-            presents: 0,
-            fps: 0.0,
-            painted: (false, 0, 0),
-            counted: (usize::MAX, 0, -1),
-        }
+        Menu { panel: None, hud: None, grade: grade::Grade::new(), pace: Pace { next: None }, failed: false }
     }
 
-    /// Records the menu's and the counter's pictures onto `back` (a buffer of
-    /// the swap chain of that size and format, in the state to be copied
-    /// into); counts the title's presents for its frame rate.
+    /// Records the picture's colours, the menu and the numbers onto `back` (a
+    /// buffer of the swap chain of that size and format, in the state to be
+    /// copied into); counts the title's presents for its frame rate.
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         note_world();
         if !on() {
             return;
         }
-        listen();
-        self.presents += 1;
-        let elapsed = self.since.elapsed();
-        if elapsed >= Duration::from_millis(500) {
-            self.fps = f64::from(self.presents) / elapsed.as_secs_f64();
-            (self.since, self.presents) = (Instant::now(), 0);
-        }
+        SCREEN.store(u64::from(width) << 32 | u64::from(height), Relaxed);
+        start();
+        self.pace.wait();
+        hud::frame();
+        // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        self.grade.record(host, &list.list, back, (width, height), format);
         let opened = open();
-        if self.failed || (!opened && counter() == 0) {
+        let level = hud::level();
+        if self.failed || (!opened && level == 0) {
             return;
         }
-        if self.writer.is_none() {
-            self.writer = menu_ui::Writer::new();
-        }
-        let Some(writer) = &mut self.writer else {
-            self.failed = true;
-            return;
-        };
-        let made = |of: &mut Option<menu_ui::Overlay>| -> bool {
+        let Pictures { panel, hud } = std::mem::take(&mut *pictures());
+        for (of, canvas) in [(&mut self.panel, panel), (&mut self.hud, hud)] {
+            let Some(canvas) = canvas else { continue };
             if of.as_ref().is_none_or(|o| o.format() != format) {
                 match menu_ui::Overlay::new(host, format) {
                     Ok(o) => *of = Some(o),
                     Err(e) => {
                         tracing::warn!(error = %e, "the settings menu cannot be drawn");
-                        return false;
+                        self.failed = true;
+                        return;
                     }
                 }
             }
-            true
-        };
-        // Not the title's: the frame recorder leaves it out.
-        #[cfg(feature = "diagnostics")]
-        let _ours = crate::replay::record::unrecorded();
-        if opened {
-            if !made(&mut self.panel) {
-                self.failed = true;
-                return;
+            if let Some(o) = of {
+                o.set(host, &canvas);
             }
-            let panel = self.panel.as_mut().expect("made above");
-            let changed = std::mem::take(&mut state().changed);
-            if changed || !self.painted.0 || self.painted.1 != height || !panel.has() {
-                let canvas = paint(writer, height, self.fps);
-                panel.set(host, &canvas);
-                self.painted = (true, height, 0);
-            }
-            let k = height as f32 / 1080.0;
-            let at = ((PANEL_X as f32 * k) as u32, (PANEL_Y as f32 * k) as u32);
-            if at.0 < width && at.1 < height {
-                panel.record(host, &list.list, back, at);
-            }
-        } else {
-            self.painted.0 = false;
         }
-        if counter() != 0 {
-            if !made(&mut self.counter) {
-                return;
+        let k = height as f32 / 1080.0;
+        if level != 0
+            && let Some(o) = &mut self.hud
+            && let Some((w, h)) = o.size()
+        {
+            // (The title's money is at the top right, its map at the bottom
+            // left, its buttons at the bottom right.)
+            let (rim_x, rim_y) = ((32.0 * k) as u32, (20.0 * k) as u32);
+            let (right, below) = hud::corner();
+            // (Beside the panel while that is shown.)
+            let left = if opened { ((PANEL_X + PANEL_W + 24.0) * k) as u32 } else { rim_x };
+            let x = if right { width.saturating_sub(w + rim_x) } else { left };
+            let y = if below { height.saturating_sub(h + rim_y) } else { rim_y };
+            o.record(host, &list.list, back, (x, y));
+        }
+        if opened && let Some(o) = &mut self.panel {
+            let at = ((PANEL_X * k) as u32, (PANEL_Y * k) as u32);
+            if at.0 < width && at.1 < height {
+                o.record(host, &list.list, back, at);
             }
-            let key = (counter(), height, (self.fps * 10.0) as i64);
-            let overlay = self.counter.as_mut().expect("made above");
-            if self.counted != key || !overlay.has() {
-                if let Some(canvas) = paint_counter(writer, height, self.fps) {
-                    overlay.set(host, &canvas);
-                }
-                self.counted = key;
-            }
-            let k = height as f32 / 1080.0;
-            // (Top left: the title's money is at the top right, its map at the
-            // bottom left, its buttons at the bottom right.)
-            overlay.record(host, &list.list, back, ((40.0 * k) as u32, (22.0 * k) as u32));
         }
     }
 }
@@ -1268,101 +1228,141 @@ impl Menu {
 mod tests {
     use super::*;
 
-    /// Every row has a name and a help text that can be written, values are
-    /// shown and change by a step, and nothing goes past the panel.
+    /// Tests that move the menu's one state, one at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// Every row of every page can be painted at common heights, the panel
+    /// fits the screen, and the chosen row is among those shown.
     #[test]
-    fn the_rows_can_be_shown() {
+    fn the_pages_can_be_painted() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut writer) = menu_ui::Writer::new() else { return };
-        for (p, page) in PAGES.iter().enumerate() {
-            assert!(!page.help.is_empty() && !page.items.is_empty());
-            for (i, item) in page.items.iter().enumerate() {
+        for page in 0..PAGES.len() {
+            for row in rows(page) {
                 {
                     let mut s = state();
-                    (s.page, s.item) = (Some(p), i);
+                    s.page = page;
+                    s.rows[page] = row;
                 }
-                assert!(!item.label.is_empty() && !item.help.is_empty(), "{}", item.label);
-                let _ = value(item);
-                let w = writer.width(menu_ui::Face::Body, 27, item.label);
-                assert!(w < 300, "{}: {w}", item.label);
-                let canvas = paint(&mut writer, 1080, 27.0);
-                assert!(canvas.w == PANEL_W as usize && canvas.h > 200);
+                let (c, hits) = paint(&mut writer, 1080);
+                assert!(c.w == PANEL_W as usize && c.h as f32 + PANEL_Y <= 1080.0, "{page} {row}: {}", c.h);
+                assert!(hits.iter().any(|(_, h)| *h == Click::Row(row)), "{page} {row}");
+                assert!(hits.iter().all(|(b, _)| b[0] >= 0 && b[2] <= c.w as i32 + 8 && b[1] >= 0 && b[3] <= c.h as i32), "{page} {row}");
             }
         }
-        let mut s = state();
-        (s.page, s.root) = (None, 0);
-        drop(s);
-        let canvas = paint(&mut writer, 1080, 27.0);
-        assert!(canvas.h > 300);
-        assert!(paint_counter(&mut writer, 1080, 27.0).is_none());
-        crate::live::set(COUNTER, 2.0);
-        assert!(paint_counter(&mut writer, 1080, 27.0).is_some());
+        for height in [720, 1440, 2160] {
+            let (c, _) = paint(&mut writer, height);
+            assert!(c.h > 0);
+        }
+        state().page = 0;
     }
 
-    /// A number goes a step at a time, to its ends, and is written as shown.
+    /// Headings cannot be chosen, and the rows go round.
     #[test]
-    fn numbers_go_by_steps() {
-        let light = PAGES.iter().find(|p| p.title == "Luz").expect("the page");
-        let item = &light.items[0];
-        let Kind::Num { var, max, .. } = item.kind else { panic!("a number") };
-        crate::live::set(var, 0.0);
-        assert_eq!(value(item), "Do jogo");
-        for _ in 0..4 {
-            change(item, true);
+    fn rows_go_round() {
+        let mut s = State { page: 0, rows: [0; PAGES.len()], note: String::new(), pad: false, changed: false, sure: None, hits: Vec::new() };
+        let all = rows(0);
+        assert_eq!(s.row(), Some(all[0]));
+        s.step(false);
+        assert_eq!(s.row(), all.last().copied());
+        s.step(true);
+        assert_eq!(s.row(), Some(all[0]));
+        for _ in 0..all.len() {
+            s.step(true);
+            assert!(items::can_choose(&PAGES[0].items[s.rows[0]]));
         }
-        assert_eq!(value(item), "20%");
-        for _ in 0..100 {
-            change(item, true);
-        }
-        assert_eq!(crate::live::number(var), Some(max));
-        change(item, false);
-        assert_eq!(value(item), "95%");
-        let last = &light.items[3];
-        let Kind::Num { var, .. } = last.kind else { panic!("a number") };
-        crate::live::set(var, 1.5);
-        assert_eq!(value(last), "1,5x");
+        assert_eq!(s.row(), Some(all[0]));
+        assert!(!s.sure(Press::Use));
+        assert!(!s.sure(Press::Reopen));
+        assert!(s.sure(Press::Reopen));
+        assert!(!s.sure(Press::Reopen));
     }
 
-    /// The distance of detail is one name among those of the variable.
     #[test]
-    fn detail_is_one_name_of_the_set() {
-        assert_eq!(detail_in(""), 1.0);
-        assert_eq!(detail_in("lod_mult=0.4"), 0.4);
-        assert_eq!(detail_in("dir_shadow_num_cascades=2, lod_mult = 0.25"), 0.25);
-        assert_eq!(detail_in("lod_mult_grass=0.1"), 1.0);
-        assert_eq!(detail_in("lod_mult=x"), 1.0);
-        assert_eq!(with_detail("", "0.4"), "lod_mult=0.4");
-        assert_eq!(with_detail("lod_mult=0.4", "1"), "");
-        assert_eq!(with_detail("a=2,lod_mult=0.4,lod_mult_grass=0.1", "0.25"), "a=2,lod_mult_grass=0.1,lod_mult=0.25");
-        for (share, _) in DETAILS {
-            assert_eq!(detail_in(&with_detail("", share)), share.parse::<f32>().unwrap());
-        }
+    fn a_script_of_keys_is_read() {
+        let press = Step::Press;
+        assert_eq!(script("3:f1, 4.5:E,x:w,-1:s,6:what,7:del"), [(3.0, press(Press::Toggle)), (4.5, press(Press::After)), (7.0, press(Press::Default))]);
+        assert!(script("").is_empty());
+        assert_eq!(script("1:600x300,2:click,3:rclick,4:wheeldown"), [(1.0, Step::Point(600, 300)), (2.0, Step::Click(0)), (3.0, Step::Click(1)), (4.0, Step::Wheel(false))]);
+        assert_eq!(script("1:pad-menu,2:pad-a,3:pad-lb,4:pad-what"), [(1.0, Step::Pad(0x302)), (2.0, Step::Pad(0x1000)), (3.0, Step::Pad(0x100))]);
     }
 
-    /// A preset sets the three it stands for, and is told from them.
+    /// The mouse picks rows and pages and turns values where they are painted,
+    /// the wheel goes from row to row, and a button held from before is no
+    /// click; a pad does what its buttons say, one of two not for the other.
     #[test]
-    fn presets_set_what_they_stand_for() {
-        change_preset(true);
-        let first = preset_next().expect("a preset");
-        for k in 1..=PRESETS.len() {
-            change_preset(true);
-            assert_eq!(preset_next(), Some((first + k) % PRESETS.len()));
-        }
-        change_preset(false);
-        let i = preset_next().expect("a preset");
-        assert_eq!([profile_next(), detail_next(), textures_next()], PRESETS[i].1);
-        for (_, [profile, detail, textures]) in PRESETS {
-            assert!(profile < PROFILES.len() && detail < DETAILS.len() && textures < TEXTURE_NAMES.len());
-        }
+    fn mouse_and_pad_do_what_the_keys_do() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut writer) = menu_ui::Writer::new() else { return };
+        OPEN.store(false, Relaxed);
+        // (The chord, held, opens it once; the pad of the title is idle until it is let go.)
+        assert!(pad(0, PAD_MENU) && pad(0, PAD_MENU) && open());
+        assert!(pad(1, 0) && pad(0, 0));
+        let page = |p: usize| {
+            let mut s = state();
+            s.page = p;
+            s.rows[p] = rows(p)[0];
+        };
+        page(5);
+        let first = state().rows[5];
+        pad(0, 2);
+        // (The other pad is at rest: no second press as the first is read again.)
+        pad(1, 0);
+        pad(0, 2);
+        pad(0, 0);
+        assert_eq!(state().rows[5], rows(5)[1]);
+        assert_eq!(pad_and_stick(0, 0, 0, 30000), pad(1, 0));
+        pad_and_stick(0, 0, 100, -100);
+        assert_eq!(state().rows[5], first);
+        pad(0, RB);
+        pad(0, 0);
+        assert_eq!(state().page, 6);
+        pad(0, LB);
+        pad(0, 0);
+        let where_ = || {
+            let s = state();
+            (s.page, s.rows[5], s.pad)
+        };
+        assert_eq!(where_(), (5, first, true));
+        assert_eq!([stick(0, 16000), stick(0, 20000), stick(5, -20000), stick(-20000, 5), stick(20000, 19999)], [0, 1, 2, 4, 8]);
+
+        let (_, hits) = paint(&mut writer, 1080);
+        let middle = |want: Click| {
+            let (b, _) = hits.iter().rev().find(|(_, c)| *c == want).expect("a place to click");
+            ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+        };
+        let (row, other) = (rows(5)[2], rows(5)[1]);
+        state().hits = hits.clone();
+        let mut m = Mouse::default();
+        m.act(middle(Click::Row(row)), [true, false]);
+        m.act(middle(Click::Row(row)), [true, false]);
+        assert_eq!(state().rows[5], first);
+        m.act(middle(Click::Row(other)), [true, false]);
+        assert_eq!(where_(), (5, other, false));
+        let it = &PAGES[5].items[other];
+        items::reset(it);
+        let was = items::value(it);
+        m.act(middle(Click::Row(other)), [false, false]);
+        m.act(middle(Click::Row(other)), [true, false]);
+        assert_ne!(items::value(it), was);
+        m.act(middle(Click::Row(other)), [false, true]);
+        assert_eq!(items::value(it), was);
+        assert!(wheel(-WHEEL / 2) && wheel(-WHEEL / 2));
+        assert_eq!(state().rows[5], row);
+        wheel(WHEEL);
+        assert_eq!(state().rows[5], other);
+        m.act(middle(Click::Page(6)), [false, false]);
+        m.act(middle(Click::Page(6)), [true, false]);
+        assert_eq!(state().page, 6);
+        assert!(pad(0, 0x2000) && !open() && pad(0, 0x2000));
+        assert!(!pad(0, 0) && !wheel(WHEEL));
+        state().page = 0;
     }
 
-    /// The passes' shaders are named by the menu, and no other's are.
     #[test]
-    fn passes_name_their_shaders() {
-        assert_eq!(skips("1f69e52b2cb228b9"), None);
-        crate::live::set(Pass::Clouds.name(), 0.0);
-        assert_eq!(skips("1f69e52b2cb228b9"), Some(true));
-        assert_eq!(skips("ffffffffffffffff"), None);
-        crate::live::set(Pass::Clouds.name(), 1.0);
-        assert_eq!(skips("0908c3a85098c08c"), Some(false));
+    fn pages_that_change_are_where_they_are_said_to_be() {
+        assert_eq!((PAGES[PLACES].title, PAGES[OVERLAY].title), ("Teleporte", "Overlay"));
+        assert!(matches!(level_row().kind, Kind::Sel { .. }));
+        assert_eq!(items::LIMITS[0], 0.0);
     }
 }

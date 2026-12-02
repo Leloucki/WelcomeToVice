@@ -34,6 +34,8 @@ struct Fence {
     /// Titles also read it straight from memory, at the fence's GPU
     /// address.
     value: AtomicU64,
+    /// The highest value the title's CPU signalled.
+    cpu: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
@@ -52,9 +54,12 @@ pub(crate) extern "system" fn create(
     out: *mut This,
 ) -> HRESULT {
     tracing::debug!(initial, flags, "fence");
+    #[cfg(windows)]
+    crate::fence_wait::find();
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
+        cpu: AtomicU64::new(0),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -84,6 +89,16 @@ extern "system" fn release(this: This) -> u32 {
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
+}
+/// Where the fence's value is.
+pub(crate) fn value_at(this: usize) -> usize {
+    fence(this as This).value.as_ptr() as usize
+}
+/// Whether the title's CPU signalled `value` or more: what it wrote before may
+/// be for what waits for `value`. (Else a queue's signal got it there: the
+/// card's order.)
+pub(crate) fn by_cpu(this: This, value: u64) -> bool {
+    fence(this).cpu.load(Ordering::Acquire) >= value
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
@@ -133,6 +148,8 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    #[cfg(windows)]
+    crate::fence_wait::moved(fence.value.as_ptr());
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -143,6 +160,8 @@ pub(crate) fn set(this: This, value: u64) {
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    // (Before the value is there to be seen.)
+    fence(this).cpu.fetch_max(value, Ordering::AcqRel);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]

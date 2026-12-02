@@ -50,9 +50,12 @@ desligada por padrão, é hoje o único jeito de ver perto disso na tela.
 
 - **DLSS** no lugar do upscaler do jogo, com geração de quadros opcional.
 - **Ray tracing pelos núcleos de RT da placa**, mais rápido que o emulado.
-- **Luz ambiente** para quando o ray tracing está desligado.
-- **Menu F1** dentro do jogo: DLSS, ray tracing, distância de detalhe, texturas
-  e teleporte.
+- **Luz nova sem ray tracing**: luz rebatida e reflexos por voxels, perto da do
+  ray tracing, por cerca de 0,4 ms da placa.
+- **Ritmo dos quadros**: os quadros deixam de alternar entre longos e curtos.
+- **Menu F1** dentro do jogo, com teclado, mouse e controle: DLSS, ray tracing,
+  luz, distância de detalhe, texturas, efeitos, cores, overlay, perfis e
+  teleporte.
 - **Ajustes de memória** para 16 GB de RAM e 12 GB de VRAM.
 
 ## O que ainda falta
@@ -61,6 +64,8 @@ desligada por padrão, é hoje o único jeito de ver perto disso na tela.
   chão com aspecto "oleoso" e sombras granuladas.
 - Com ray tracing a VRAM fica no limite e às vezes faltam texturas.
 - Com 16 GB de RAM a cidade engasga ao andar.
+- Sem ray tracing: debaixo da água fica preto e alguns vidros somem por um
+  quadro.
 
 ## Como jogar
 

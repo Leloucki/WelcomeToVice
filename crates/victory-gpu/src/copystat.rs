@@ -558,7 +558,7 @@ mod own_tests {
     /// and only for at least this block).
     #[test]
     fn a_block_is_counted_while_it_lives() {
-        let block = vec![1u8; 8 << 20];
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
         assert!(owned(3) >= 8 << 20);
         assert!(owned(7) >= 1);
         drop(block);
@@ -801,6 +801,23 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+}
+
+/// Whether the memory lines are due: every 5 s, or as many as
+/// `VICTORY_METER_MEMORY_S` says. (They look through what this crate keeps with
+/// its locks held: while the title streamed, the threads that record and land
+/// waited for that up to 243 ms, some 3 s of 25 in all, run MV1.)
+fn memory_due() -> bool {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_METER_MEMORY_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5));
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if last != 0 && now < last + (every * 1000).saturating_sub(500) {
+        return false;
+    }
+    LAST.store(now.max(1), Relaxed);
+    true
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -1198,6 +1215,13 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
+/// Whether list calls are timed (`VICTORY_RECORD_TIMES=0`: not; some 35,000 a
+/// frame, two looks at the clock each).
+pub(crate) fn record_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_TIMES").is_none_or(|v| v != "0"))
+}
+
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();
@@ -1390,6 +1414,14 @@ pub(crate) fn log(frames: f64) {
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames)
     );
+    crate::watch::guard_epoch_line(frames);
+    crate::watch::low_line(frames);
+    crate::watch::ask_epoch_line(frames);
+    crate::watch::ask_early_line(frames);
+    crate::queue::waits_line(frames);
+    if let Some(sites) = crate::watch::guard_sites(frames) {
+        tracing::info!("the guards' lock per frame by the line that took it (VICTORY_GUARD_SITES), ms: {sites}");
+    }
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1604,7 +1636,9 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    log_memory();
+    if memory_due() {
+        log_memory();
+    }
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();

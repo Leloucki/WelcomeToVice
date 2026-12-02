@@ -185,6 +185,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Its submission is being prepared.
+    begun: AtomicBool,
 }
 
 #[derive(Default)]
@@ -198,6 +200,10 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// What it asks the write watch about, for [`Recording::asks`].
+    asks: Vec<(usize, usize)>,
+    /// The ranges it refreshes of copies only read ([`Recording::take_refreshes`]).
+    refreshes: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 impl Recording {
@@ -208,7 +214,23 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
         }
+    }
+
+    /// Its submission is being prepared from here on.
+    pub(crate) fn begin(&self) {
+        self.begun.store(true, Release);
+    }
+
+    pub(crate) fn begun(&self) -> bool {
+        self.begun.load(Acquire)
+    }
+
+    /// Translated: the ranges its submission refreshes of copies only read
+    /// (`VICTORY_READ_AHEAD`; nothing without it), once.
+    pub(crate) fn take_refreshes(&self) -> Vec<(Arc<crate::shadow::Shadow>, usize, usize)> {
+        std::mem::take(&mut held(&self.inner).refreshes)
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -221,6 +243,12 @@ impl Recording {
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Translated: what its submission asks the write watch about
+    /// (`VICTORY_ASK_THREAD`; nothing without it).
+    pub(crate) fn asks(&self) -> Vec<(usize, usize)> {
+        held(&self.inner).asks.clone()
     }
 
     /// The list of ours it went to (null: it was never begun).
@@ -246,10 +274,14 @@ impl Recording {
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let asks = if closed && crate::watch::ask_thread() { super::to_ask(back) } else { Vec::new() };
+            let refreshes = if closed && crate::queue::ahead::on() { super::to_refresh(back) } else { Vec::new() };
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
+                inner.asks = asks;
+                inner.refreshes = refreshes;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 self.moved.notify_all();
@@ -299,11 +331,30 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// `VICTORY_LIST_PRIORITY=-1|1|2` (nothing unset: normal): the priority of the
+/// threads that translate lists. The thread that submits stands for them 8 to
+/// 12 ms in the frames of 45 ms and more, when the title's threads (+2) and
+/// the streaming's want every core.
+fn list_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    static ASKED: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let asked = std::env::var("VICTORY_LIST_PRIORITY").ok()?.trim().parse::<i32>().ok().filter(|p| matches!(p, -1 | 1 | 2))?;
+        tracing::info!(priority = asked, "the threads that translate lists (VICTORY_LIST_PRIORITY)");
+        Some(asked)
+    });
+    if let Some(priority) = asked {
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
+            list_priority();
             crate::queue::no_drain_here();
             loop {
                 let recording = {
@@ -837,6 +888,17 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// Diagnostics: which code of the title's sets a pipeline (`crate::pipeline::watch_call`).
+#[cfg(feature = "diagnostics")]
+extern "system" fn set_pipeline_watched(this: This, pipeline: This) {
+    crate::pipeline::watch_call(pipeline);
+    set_pipeline(this, pipeline);
+}
+#[cfg(feature = "diagnostics")]
+const SET_PIPELINE_METHOD: *const () = set_pipeline_watched as *const ();
+#[cfg(not(feature = "diagnostics"))]
+const SET_PIPELINE_METHOD: *const () = set_pipeline as *const ();
+
 const MINE: [(usize, *const ()); 50] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
@@ -852,7 +914,7 @@ const MINE: [(usize, *const ()); 50] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, SET_PIPELINE_METHOD),
     (26, barrier as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),

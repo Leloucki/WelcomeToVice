@@ -1377,3 +1377,74 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+/// `VICTORY_SORT_TEST=<container>`: the title's `CS_SortRayTiles` (groups of 256 threads, a
+/// class of the ray tiles each, two passes of a radix sort). What it leaves in a class's list
+/// is what was there, in another order, however many there are. (The bytes are the title's:
+/// not part of the source; without them the test does nothing. `VICTORY_LDS_LOOPS=1` as in
+/// a run.)
+#[test]
+fn a_list_of_ray_tiles_sorted_is_whole() {
+    let Some(path) = std::env::var_os("VICTORY_SORT_TEST") else {
+        return;
+    };
+    let container = std::fs::read(path).expect("the container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::translate(&container);
+    lower::TEST_HOST_WAVE.set(was);
+    let shader = shader.expect("it translates");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("a hardware device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("a pipeline");
+    const CLASSES: usize = 32;
+    const ROOM: usize = 30 * 34;
+    // (Places in the heap: the constants 101, then the counts, the list between, the list.)
+    const AT: u32 = 102;
+    let mut ud = vec![0u32; shader.user_data_dwords().max(8) as usize];
+    ud[4] = 0;
+    ud[5] = AT * 32;
+    let mut cb = vec![0u32; 160 * 4];
+    cb[151 * 4] = 30;
+    cb[151 * 4 + 1] = 34;
+    let mut wrong = Vec::new();
+    for from in (1..=ROOM).step_by(CLASSES) {
+        let counts: Vec<usize> = (0..CLASSES).map(|c| (from + c).min(ROOM)).collect();
+        let mut args = vec![0u32; CLASSES * 8];
+        let mut list = vec![0u32; CLASSES * ROOM];
+        for (c, &count) in counts.iter().enumerate() {
+            args[c * 8] = count as u32;
+            for i in 0..count {
+                let h = (i as u32 + 1).wrapping_mul(0x9e37_79b1).wrapping_add((c as u32).wrapping_mul(0x85eb_ca6b));
+                // a tile's number in the low half, a key in the high one
+                list[c * ROOM + i] = (i as u32 + 1) | (h & 0x3fff_0000);
+            }
+        }
+        let between = vec![0u32; CLASSES * ROOM];
+        let mut views = vec![View::RawUav(1); AT as usize - 1];
+        views.push(View::Cbv(&cb));
+        views.push(View::RawUavOf(&args));
+        views.push(View::FloatUavOf(&between));
+        views.push(View::FloatUavOf(&list));
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(ud.clone()))], views: &views, samplers: &[], groups: [CLASSES as u32, 1, 1] })
+            .expect("the dispatch");
+        let after = &out[out.len() - 1];
+        for (c, &count) in counts.iter().enumerate() {
+            let mut had: Vec<u32> = list[c * ROOM..c * ROOM + count].to_vec();
+            let mut has: Vec<u32> = after[c * ROOM..c * ROOM + count].to_vec();
+            // (Whether the order is right too: told, not asked. Lanes of several waves take
+            // their places in whatever order they come.)
+            let in_order = has.windows(2).all(|w| w[0] >> 16 >= w[1] >> 16);
+            had.sort_unstable();
+            has.sort_unstable();
+            if had != has {
+                let lost = had.iter().filter(|x| has.binary_search(x).is_err()).count();
+                wrong.push((count, lost, in_order));
+            }
+        }
+    }
+    wrong.sort_unstable();
+    wrong.dedup();
+    eprintln!("sorted wrong: {} of {ROOM} counts (count, tiles lost, in order): {:?}", wrong.len(), &wrong[..wrong.len().min(80)]);
+    assert!(wrong.is_empty());
+}

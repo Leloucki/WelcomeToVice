@@ -382,6 +382,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: a NUL-terminated message, for the length of this call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    if let Some(model) = driver_model_in(text) {
+        DRIVER_MODEL.store(model, std::sync::atomic::Ordering::Relaxed);
+    }
     match kind {
         0 => tracing::info!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),
@@ -797,7 +800,7 @@ fn tag(list: crate::object::This, token: usize, frame: u32, inputs: &UpscaleInpu
     let failed = if set != 0 { STATS[5].fetch_add(1, Relaxed) + 1 } else { 0 };
     note("tags in the list", n, set, failed);
     if upscales && set == 0 {
-        evaluate_dlss(api, token, commands.as_raw());
+        evaluate_dlss(api, token, frame, commands.as_raw());
     }
     crate::list::replay_state(list);
     if set == 0 {
@@ -872,9 +875,20 @@ pub(crate) fn dlss_preset() -> u32 {
     from_env
 }
 
-/// The menu chose the model (`dlss_preset`'s numbers).
-pub(crate) fn set_dlss_preset(p: u32) {
-    PRESET.store(p, std::sync::atomic::Ordering::Relaxed);
+/// The model the driver has put in the place of the one asked for (NVIDIA's
+/// app, for the program or for all; `dlss_preset`'s numbers, 0: none so far).
+static DRIVER_MODEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What a line of NGX's log says of it.
+fn driver_model_in(text: &str) -> Option<u32> {
+    let (_, rest) = text.split_once("[SuperSampling] Override Reported: ModelPreset, Value: ")?;
+    let (value, rest) = rest.split_once(',')?;
+    rest.contains("Applied: Yes").then(|| value.trim().parse().ok())?
+}
+
+/// Its letter ("": the driver leaves the model alone, or it is not known).
+pub(crate) fn driver_model() -> &'static str {
+    dlss_preset_name(DRIVER_MODEL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The model's letter ("" for the default).
@@ -999,15 +1013,33 @@ static EVALUATED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic
 
 /// DLSS, recorded into `commands` (an open list of ours) for frame
 /// `token`, out of what was tagged for it just now.
-fn evaluate_dlss(api: &Api, token: usize, commands: *mut c_void) {
+fn evaluate_dlss(api: &Api, token: usize, frame: u32, commands: *mut c_void) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(evaluate) = api.evaluate_feature else {
         return;
     };
     let view = viewport();
     let inputs: [*const Base; 1] = [std::ptr::from_ref(&view).cast()];
+    // One at a time: the frames' lists are made by threads of ours side by
+    // side, and Streamline does not keep them apart. One came while another
+    // made the feature anew (40 ms), found the old one gone, made it again,
+    // and so on every frame: 62 evaluations failed and 5 GB of the card's
+    // memory were gone (a player's run of 1/12, the model changed).
+    // (The frame evaluated last: the history NGX keeps goes from one to the
+    // next in the order they are recorded.)
+    static LAST: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: Streamline's token, a viewport alive for the call, an open list.
     let done = unsafe { evaluate(DLSS, token as *const c_void, inputs.as_ptr(), 1, commands) };
+    if frame != last.wrapping_add(1) && *last != 0 {
+        static OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = OUT.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(n, frame, after = *last, "Streamline: DLSS evaluated frames out of order");
+        }
+    }
+    *last = frame;
+    drop(last);
     let n = EVALUATED[0].fetch_add(1, Relaxed) + 1;
     let failed = if done != 0 { EVALUATED[1].fetch_add(1, Relaxed) + 1 } else { 0 };
     note("DLSS evaluated", n, done, failed);
@@ -1099,6 +1131,15 @@ fn inverse(m: &[f32; 16]) -> Option<[f32; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drivers_model_is_read_from_the_log() {
+        let line = "[Unknown(32765)] [2026-12-01 12:09:47] [NGXOverrideStatusCallback:2325] Feature [SuperSampling] Override Reported: ModelPreset, Value: 11, Requested: Yes, Applied: Yes, Is Latest: Yes";
+        assert_eq!(driver_model_in(line), Some(11));
+        assert_eq!(driver_model_in(&line.replace("Applied: Yes", "Applied: No")), None);
+        assert_eq!(driver_model_in("Feature [SuperSampling] Override Reported: ScalingFactor, Value: 0.000000, Requested: Yes"), None);
+        assert_eq!((dlss_preset_name(11), dlss_preset_name(0)), ("K", ""));
+    }
 
     /// The structures are the SDK's sizes (x64, SDK 2.14.16).
     #[test]

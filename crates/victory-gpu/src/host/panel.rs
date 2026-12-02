@@ -1,5 +1,6 @@
 //! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
+//! default, and then F3 is the menu's overlay's, `menu/hud.rs`; asked for, F3
+//! shows and hides it while our window has the focus): white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
@@ -52,7 +53,7 @@ fn lines() -> u32 {
 /// at most half a second old.
 const UPLOADS: usize = 4;
 
-fn asked() -> bool {
+pub(super) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
 }
@@ -65,6 +66,9 @@ fn shown() -> &'static AtomicBool {
 
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
+    if !asked() {
+        return false;
+    }
     static DOWN: AtomicBool = AtomicBool::new(false);
     // SAFETY: a plain query.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;

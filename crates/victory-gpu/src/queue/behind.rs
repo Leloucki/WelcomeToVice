@@ -103,6 +103,16 @@ pub(super) trait Work: Send {
     fn raises(&self) -> bool {
         true
     }
+    /// Whether the card met this wait: a queue's signal, or a value a list wrote
+    /// ([`card_order`]). What is behind it was written before it was put in the
+    /// line, or before a wait some queue went past that the CPU met.
+    fn by_card(&self) -> bool {
+        false
+    }
+    /// What the line stands at while this is not free to go (timeline).
+    fn stands(&self) -> &'static str {
+        "the line stands at something"
+    }
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
@@ -116,6 +126,8 @@ struct Entry<W> {
     mark: u64,
     /// When that was (counters).
     pushed: Instant,
+    /// The copies of mappings made before it (`crate::watch::mapping_mark`).
+    maps: u64,
 }
 
 struct State<W> {
@@ -137,6 +149,8 @@ struct State<W> {
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
     floors: Vec<(usize, u64)>,
+    /// Per queue, when it last went past such a wait.
+    met: Vec<(usize, Instant)>,
 }
 
 impl<W> State<W> {
@@ -144,12 +158,90 @@ impl<W> State<W> {
         self.floors.iter().find(|f| f.0 == queue).map_or(0, |f| f.1)
     }
 
+    /// When what `queue` is given, put in the line at `pushed`, was submitted at
+    /// the latest: what is behind a wait the CPU meets may have been written
+    /// just before it was met.
+    fn submitted(&self, queue: usize, pushed: Instant) -> Instant {
+        self.met.iter().find(|m| m.0 == queue).map_or(pushed, |m| m.1.max(pushed))
+    }
+
     fn raise(&mut self, queue: usize, mark: u64) {
+        let now = Instant::now();
+        match self.met.iter_mut().find(|m| m.0 == queue) {
+            Some(m) => m.1 = now,
+            None => self.met.push((queue, now)),
+        }
         match self.floors.iter_mut().find(|f| f.0 == queue) {
             Some(f) => f.1 = f.1.max(mark),
             None => self.floors.push((queue, mark)),
         }
     }
+
+    /// `queue` went past a wait the card met: what any queue went past that the
+    /// CPU met may be behind it (the one that met it among them).
+    fn raise_as_card(&mut self, queue: usize) {
+        if let Some(latest) = self.met.iter().map(|m| m.1).max() {
+            match self.met.iter_mut().find(|m| m.0 == queue) {
+                Some(m) => m.1 = latest,
+                None => self.met.push((queue, latest)),
+            }
+        }
+        if let Some(mark) = self.floors.iter().map(|f| f.1).max() {
+            match self.floors.iter_mut().find(|f| f.0 == queue) {
+                Some(f) => f.1 = mark,
+                None => self.floors.push((queue, mark)),
+            }
+        }
+    }
+}
+
+/// `VICTORY_CARD_ORDER=1` (off by default; `VICTORY_AB` can switch it in
+/// diagnostics builds): a wait of a queue's that the card met (a fence another
+/// queue signalled, a value a list wrote at the bottom of the pipe) does not
+/// have what is behind it count as written up to that moment: the title's CPU
+/// wrote it before the submission, as it did for one behind no wait. A wait the
+/// CPU met does, and what a queue goes past behind the card's signals counts
+/// from the latest of those, of whatever queue: the CPU may have met that
+/// queue's wait for what this one waits for through it.
+///
+/// Every submission behind a wait asked the write watch anew, and stood for a
+/// round of the heaps' records begun after the wait was met (2.4 ms a frame of
+/// the preparing thread's, run LW1).
+pub(crate) fn card_order() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_CARD_ORDER").is_some() {
+        // (Who wrote what is kept in both.)
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ORDER").is_some_and(|v| v == "1"))
+}
+
+fn card_order_now() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_ORDER") {
+        return on;
+    }
+    card_order()
+}
+
+/// Since the last line, waits of queues that were gone past: met by the CPU (a
+/// fence, a value), by the card (a fence, a value).
+static WAITS_MET: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`WAITS_MET`], taken, for the log: per frame.
+pub(crate) fn waits_line(frames: f64) {
+    if !card_order() {
+        return;
+    }
+    let n = WAITS_MET.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "waits of queues gone past per frame (VICTORY_CARD_ORDER): met by the CPU {:.1} fences and {:.1} values, by the card {:.1} fences and {:.1} values",
+        n[0],
+        n[1],
+        n[2],
+        n[3]
+    );
 }
 
 /// See the module's text.
@@ -173,6 +265,7 @@ impl<W: Work> Lane<W> {
                 presents: 0,
                 runs: 0,
                 floors: Vec::new(),
+                met: Vec::new(),
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -188,7 +281,7 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what, mark, pushed: Instant::now() });
+        state.items.push_back(Entry { number, queue, what, mark, pushed: Instant::now(), maps: crate::watch::mapping_mark() });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -277,10 +370,12 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        let standing = crate::timeline::Standing::begin(state.items.front().map_or("", |e| e.what.stands()));
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
+                            standing.end();
                             break;
                         }
                     }
@@ -303,12 +398,12 @@ impl<W: Work> Lane<W> {
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
-        let pushed = entry.pushed;
+        let (pushed, maps) = (entry.pushed, entry.maps);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, mark, pushed });
+            state.items.insert(at + i, Entry { number, queue, what, mark, pushed, maps });
         }
     }
 
@@ -368,11 +463,16 @@ impl<W: Work> Lane<W> {
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
         let mut pushed = entry.pushed;
+        let mut maps = entry.maps;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
             // A wait that goes: what its queue has behind it was written
             // before it was met, which is now at the latest.
-            let later = W::mark_later();
-            self.lock().raise(entry.queue, later);
+            if entry.what.by_card() {
+                self.lock().raise_as_card(entry.queue);
+            } else {
+                let later = W::mark_later();
+                self.lock().raise(entry.queue, later);
+            }
         }
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
@@ -408,20 +508,24 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, mark: theirs, pushed: theirs_pushed } = next;
+            let Entry { number, queue, what, mark: theirs, pushed: theirs_pushed, maps: theirs_maps } = next;
             let waits = what.ask().is_some() && what.raises();
+            let card = waits && what.by_card();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
                     pushed = pushed.max(theirs_pushed);
-                    if waits {
+                    maps = maps.max(theirs_maps);
+                    if card {
+                        self.lock().raise_as_card(queue);
+                    } else if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, pushed: theirs_pushed });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, pushed: theirs_pushed, maps: theirs_maps });
                     break;
                 }
             }
@@ -431,9 +535,16 @@ impl<W: Work> Lane<W> {
             entry.what.marked(mark.max(floor));
             #[cfg(feature = "diagnostics")]
             crate::watch::epoch_of(Some(pushed));
+            // (One whose wait was not met: at no known time.)
+            let at = self.lock().submitted(entry.queue, pushed);
+            crate::watch::submitted((!forced).then_some(at));
         }
-        let _ = pushed;
+        if runs > 0 {
+            crate::fence_wait::settle(pushed);
+            crate::watch::mapping_settle(maps);
+        }
         entry.what.go(forced);
+        crate::watch::submitted(None);
         #[cfg(feature = "diagnostics")]
         crate::watch::epoch_of(None);
         {
@@ -501,10 +612,20 @@ impl Work for Job {
         matches!(self, Job::Lists(..))
     }
 
+    fn stands(&self) -> &'static str {
+        match self {
+            Job::Wait(..) => "the line stands at a fence",
+            Job::Value(..) => "the line stands at a value in memory",
+            Job::Lists(..) => "the line stands at lists being translated",
+            _ => "the line stands at something",
+        }
+    }
+
     fn unfold(self) -> Vec<Self> {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
+        recordings.iter().for_each(|r| r.begin());
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let began = Instant::now();
         let jobs = jobs_of(queue as This, &lists);
@@ -542,6 +663,19 @@ impl Work for Job {
             Job::Value(wait) => wait.met(),
             _ => true,
         }
+    }
+
+    fn by_card(&self) -> bool {
+        if !card_order() {
+            return false;
+        }
+        let (card, kind) = match self {
+            &Job::Wait(fence, value) => (!crate::fence::by_cpu(fence as This, value), 0),
+            Job::Value(wait) => (super::told_by_card(wait), 1),
+            _ => return false,
+        };
+        WAITS_MET[if card { 2 + kind } else { kind }].fetch_add(1, Relaxed);
+        card && card_order_now()
     }
 
     fn marked(&mut self, mark: u64) {
@@ -850,7 +984,16 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
+        let early = super::early::on().then(|| recordings.clone());
+        let ahead = super::ahead::on().then(|| recordings.clone());
         LANE.push(queue, [Job::Lists(queue, recordings)]);
+        if let Some(recordings) = ahead {
+            super::ahead::submitted(recordings);
+        }
+        // (In the line by now: what is asked from here on holds for it.)
+        if let Some(recordings) = early {
+            super::early::submitted(recordings);
+        }
         room(before + 1);
         return;
     }
@@ -979,6 +1122,9 @@ mod tests {
     enum T {
         /// Stands until the fence has the value.
         Wait(usize, u64),
+        /// Stands until the fence has the value, which the card's order gives it
+        /// unless the CPU signalled it.
+        CardWait(usize, u64),
         Run(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
@@ -992,9 +1138,12 @@ mod tests {
         type Ask = (usize, u64);
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
-                &T::Wait(fence, value) => Some((fence, value)),
+                &T::Wait(fence, value) | &T::CardWait(fence, value) => Some((fence, value)),
                 _ => None,
             }
+        }
+        fn by_card(&self) -> bool {
+            matches!(self, &T::CardWait(fence, value) if !crate::fence::by_cpu(fence as This, value))
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
@@ -1024,6 +1173,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
+                T::CardWait(..) => {}
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1256,4 +1406,47 @@ mod tests {
             std::thread::yield_now();
         }
     }
+
+    /// What is behind a wait the card met counts as submitted when it was put in
+    /// the line, or when the latest wait of any queue was met that the CPU met;
+    /// behind one the CPU met, when that was.
+    #[test]
+    fn behind_the_cards_signals_the_cpus_waits_count() {
+        let lane: Lane<T> = Lane::new();
+        let log: Log = Default::default();
+        let (by_queue, by_cpu) = (fence() as This, fence() as This);
+        let pause = || std::thread::sleep(Duration::from_millis(2));
+        let long_ago = Instant::now();
+        pause();
+        // A queue's signal, waited for by queue 2: nothing is raised.
+        lane.push(2, [T::CardWait(by_queue as usize, 5), T::Run("a", log.clone())]);
+        lane.look(u64::MAX);
+        assert!(log.lock().unwrap().is_empty());
+        crate::fence::set(by_queue, 5);
+        lane.look(u64::MAX);
+        assert_eq!(*log.lock().unwrap(), ["a"]);
+        assert_eq!(lane.lock().submitted(2, long_ago), long_ago);
+        // The CPU's signal, waited for by queue 1: what is behind it is of then.
+        pause();
+        lane.push(1, [T::CardWait(by_cpu as usize, 7), T::Run("b", log.clone())]);
+        let before = Instant::now();
+        pause();
+        crate::fence::signal(by_cpu, 7);
+        lane.look(u64::MAX);
+        let met = lane.lock().submitted(1, long_ago);
+        assert!(met > before, "what is behind it may have been written up to now");
+        assert_eq!(lane.lock().submitted(2, long_ago), long_ago, "another queue is not behind it yet");
+        // Queue 1 signals, queue 2 waits for that: behind it stands what queue 1
+        // went past, not now.
+        pause();
+        lane.push(1, [T::Signal(by_queue as usize, 6, log.clone())]);
+        lane.push(2, [T::CardWait(by_queue as usize, 6), T::Run("c", log.clone())]);
+        lane.look(u64::MAX);
+        assert_eq!(log.lock().unwrap().last().unwrap(), "c");
+        assert_eq!(lane.lock().submitted(2, long_ago), met);
+        let pushed = Instant::now();
+        assert_eq!(lane.lock().submitted(2, pushed), pushed);
+    }
+
+
 }

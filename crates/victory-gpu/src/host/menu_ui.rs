@@ -92,6 +92,18 @@ impl Canvas {
         }
     }
 
+    /// A box whose right side leans: it ends at the right edge above and
+    /// `cut` before it below, smoothed.
+    pub(super) fn slab(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), cut: i32, colour: [u8; 3], alpha: f32) {
+        let h = (y1 - y0).max(1) as f32;
+        for y in y0.max(0)..y1.min(self.h as i32) {
+            let end = x1 as f32 - cut as f32 * ((y - y0) as f32 + 0.5) / h;
+            for x in x0.max(0)..(end.ceil() as i32).min(self.w as i32) {
+                self.over(x, y, colour, alpha * (end - x as f32).clamp(0.0, 1.0));
+            }
+        }
+    }
+
     /// The chosen row: white at the left, fading to a grey at the right along
     /// a diagonal, as the title draws its own lists'.
     pub(super) fn chosen(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32)) {
@@ -291,57 +303,73 @@ pub(super) struct Overlay {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     picture: Option<Picture>,
+    /// How much of the picture is shown.
+    shown: (usize, usize),
 }
 // SAFETY: free-threaded objects; used under the presenter's lock.
 unsafe impl Send for Overlay {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+pub(super) fn compile(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call.
     unsafe {
-        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("menu"), None, None, entry, target, 0, 0, &mut code, None)?;
+        D3DCompile(source.as_ptr().cast(), source.len(), s!("menu"), None, None, entry, target, 0, 0, &mut code, None)?;
     }
     code.ok_or_else(windows::core::Error::empty)
 }
 
+/// A pass that draws one triangle into a target of `format`, over it
+/// (`blend`: the colour multiplied by its alpha already) or in its place. The
+/// root signature is the shaders' own.
+pub(super) fn pipeline(
+    device: &ID3D12Device,
+    vs: &ID3DBlob,
+    ps: &ID3DBlob,
+    format: DXGI_FORMAT,
+    blend: bool,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    // SAFETY: the blobs' own bytes, alive through the calls.
+    unsafe {
+        let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() };
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(vs))?;
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: code(vs),
+            PS: code(ps),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = format;
+        desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: blend.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let pso = device.CreateGraphicsPipelineState(&desc)?;
+        Ok((root, pso))
+    }
+}
+
 impl Overlay {
     pub(super) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Overlay> {
-        let (vs, ps) = (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?);
-        // SAFETY: the blobs' own bytes, alive through the calls.
-        unsafe {
-            let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() };
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes(&vs))?;
-            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                VS: code(&vs),
-                PS: code(&ps),
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    ..Default::default()
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                ..Default::default()
-            };
-            desc.RTVFormats[0] = format;
-            desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D12_BLEND_ONE,
-                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-                BlendOp: D3D12_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D12_BLEND_ONE,
-                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
-                BlendOpAlpha: D3D12_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-                ..Default::default()
-            };
-            let pso = host.device.CreateGraphicsPipelineState(&desc)?;
-            Ok(Overlay { format, root, pso, picture: None })
-        }
+        let (vs, ps) = (compile(SOURCE, s!("vs"), s!("vs_5_1"))?, compile(SOURCE, s!("ps"), s!("ps_5_1"))?);
+        let (root, pso) = pipeline(&host.device, &vs, &ps, format, true)?;
+        Ok(Overlay { format, root, pso, picture: None, shown: (0, 0) })
     }
 
     pub(super) fn format(&self) -> DXGI_FORMAT {
@@ -385,24 +413,34 @@ impl Overlay {
 
     /// `canvas` is what it shows from the next [`Self::record`] on.
     pub(super) fn set(&mut self, host: &Host, canvas: &Canvas) {
-        if self.picture.as_ref().is_none_or(|p| (p.w, p.h) != (canvas.w, canvas.h)) {
-            // (What the card may still read stays: a size changes a few times a run.)
+        if self.picture.as_ref().is_none_or(|p| canvas.w > p.w || canvas.h > p.h) {
+            let (w, h) = self.picture.as_ref().map_or((0, 0), |p| (p.w, p.h));
+            // (What the card may still read stays: it only grows, a few times a run.)
             std::mem::forget(self.picture.take());
-            self.picture = Self::make(host, canvas.w, canvas.h);
+            self.picture = Self::make(host, canvas.w.max(w).next_multiple_of(64), canvas.h.max(h).next_multiple_of(64));
         }
+        self.shown = (canvas.w, canvas.h);
         let Some(p) = &mut self.picture else { return };
         p.turn = (p.turn + 1) % TURNS;
         let pitch = (p.w * 4).next_multiple_of(256);
         let to = p.uploads[p.turn].1;
         for y in 0..p.h {
-            // SAFETY: a mapped upload buffer of `pitch * h` bytes the card read a while ago.
-            unsafe { std::ptr::copy_nonoverlapping(canvas.px.as_ptr().add(y * p.w * 4), to.add(y * pitch), p.w * 4) };
+            let row = if y < canvas.h { canvas.w * 4 } else { 0 };
+            // SAFETY: a mapped upload buffer of `pitch * h` bytes the card read a while ago; beyond the canvas
+            // it is see-through.
+            unsafe {
+                if row > 0 {
+                    std::ptr::copy_nonoverlapping(canvas.px.as_ptr().add(y * row), to.add(y * pitch), row);
+                }
+                std::ptr::write_bytes(to.add(y * pitch + row), 0, p.w * 4 - row);
+            }
         }
         p.fresh = true;
     }
 
-    pub(super) fn has(&self) -> bool {
-        self.picture.is_some()
+    /// The size of what it shows.
+    pub(super) fn size(&self) -> Option<(u32, u32)> {
+        self.picture.as_ref().map(|_| (self.shown.0 as u32, self.shown.1 as u32))
     }
 
     /// Lays the picture at (`x`, `y`) over `back` (a buffer of the swap chain
@@ -487,6 +525,14 @@ mod tests {
         assert_eq!(&c.px[0..4], &[10, 20, 30, 255]);
         assert_eq!(other[4 * (59 * c.w + 5)..].len(), c.px[4 * (59 * c.w + 5)..].len());
         assert!(w.paragraph(&mut c, (0, 0), 100, Face::Body, 20, 26, [255; 3], "um texto que precisa de duas linhas") >= 52);
+    }
+
+    #[test]
+    fn a_slab_leans_at_its_right() {
+        let mut c = Canvas::new(40, 20);
+        c.slab((0, 0), (40, 20), 10, [255; 3], 1.0);
+        let alpha = |x: usize, y: usize| c.px[(y * 40 + x) * 4 + 3];
+        assert_eq!((alpha(38, 0), alpha(38, 19), alpha(0, 19), alpha(29, 19)), (255, 0, 255, 255));
     }
 
     #[test]

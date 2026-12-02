@@ -82,6 +82,89 @@ pub(crate) fn gone(texture: usize) {
     }
 }
 
+/// A texture brought up to date, and how it waited ([`slow`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) struct Slow {
+    pub(crate) slot: u32,
+    pub(crate) address: u64,
+    pub(crate) bytes: u64,
+    pub(crate) first: u32,
+    /// When it began to wait, and when a look last found its memory away.
+    pub(crate) since: u64,
+    pub(crate) away: u64,
+    /// `how` of the queue's record; what the slot showed meanwhile.
+    pub(crate) how: u8,
+    pub(crate) shows: usize,
+    /// Frames since it was written last, and since it was due.
+    pub(crate) frames: u64,
+    pub(crate) late: u64,
+    pub(crate) mapped: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+const SHOWED: [&str; 4] = ["nothing", "gray", "another", "itself, empty"];
+#[cfg(feature = "diagnostics")]
+const CAUSES: [&str; 6] = ["plain", "a table's grace", "found by a look", "told of", "no room", "a pass ended before it"];
+
+/// Of what the slots showed meanwhile (nothing, gray, another) and why they waited:
+/// how many textures of 128 KiB and more waited 100 ms and more, and their ms.
+#[cfg(feature = "diagnostics")]
+static SLOW: [[[AtomicU64; 2]; CAUSES.len()]; SHOWED.len()] = [const { [const { [const { AtomicU64::new(0) }; 2] }; CAUSES.len()] }; SHOWED.len()];
+
+/// A texture is brought up to date after a wait.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slow(s: Slow) {
+    let ms = crate::host::now_ms().saturating_sub(s.since);
+    if s.since == 0 || ms < 100 || s.bytes < 128 << 10 {
+        return;
+    }
+    let cause = match s.how {
+        h if h & 4 != 0 => 4,
+        h if h & 16 != 0 => 5,
+        h if h & 2 != 0 && h & 8 != 0 => 3,
+        h if h & 2 != 0 => 2,
+        h if h & 1 != 0 => 1,
+        _ => 0,
+    };
+    let at = &SLOW[s.shows.min(3)][cause];
+    at[0].fetch_add(1, Relaxed);
+    at[1].fetch_add(ms, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if s.shows != 2 && SAID.fetch_add(1, Relaxed) < 600 {
+        let away = if s.away == 0 { 0 } else { crate::host::now_ms().saturating_sub(s.away) };
+        tracing::info!(
+            slot = s.slot,
+            address = format_args!("{:#x}", s.address),
+            bytes = s.bytes,
+            first_level = s.first,
+            ms,
+            showed = SHOWED[s.shows.min(3)],
+            why = CAUSES[cause],
+            how = s.how,
+            away_ms = away,
+            frames_since_written = s.frames,
+            frames_since_due = s.late,
+            mapped_before = s.mapped,
+            "a texture brought up to date late"
+        );
+    }
+}
+
+/// For the line of every few seconds: [`SLOW`] since the last one.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slow_line() -> Option<String> {
+    let mut parts = Vec::new();
+    for (shows, name) in SHOWED.iter().enumerate() {
+        for (cause, why) in CAUSES.iter().enumerate() {
+            let [n, ms] = [0, 1].map(|i| SLOW[shows][cause][i].swap(0, Relaxed));
+            if n > 0 {
+                parts.push(format!("showed {name}, {why}: {n}, mean {} ms", ms / n));
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 /// The bucket bound under which `share` of `counts` lie.
 fn under(counts: &[u64], share: f64) -> String {
     let all: u64 = counts.iter().sum();

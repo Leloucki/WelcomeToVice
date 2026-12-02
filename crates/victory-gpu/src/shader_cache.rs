@@ -156,17 +156,30 @@ fn build() -> [u8; 32] {
 }
 
 /// [`build`] for this container: a program that walks ray-tracing structures
-/// is translated otherwise with `VICTORY_RT_CORES=1`, and only such a one.
+/// is translated otherwise with `VICTORY_RT_CORES=1`, and only such a one; one
+/// that shares memory in a group run as host waves of 32, with
+/// `VICTORY_LDS_LOOPS=1`; one `VICTORY_WAVE_WIDE_FOR` names.
 fn build_of(container: &[u8]) -> [u8; 32] {
     let build = build();
-    if !victory_shader::emit::rt_cores() || !victory_shader::emit::walks_structures(container) {
+    let cores = victory_shader::emit::rt_cores() && victory_shader::emit::walks_structures(container);
+    let loops = victory_shader::emit::lds_loops() && victory_shader::emit::splits_lds(container);
+    let wide = victory_shader::emit::wide_for(container);
+    if !cores && !loops && !wide {
         return build;
     }
     let mut hash = blake3::Hasher::new();
     hash.update(&build);
-    hash.update(b"VICTORY_RT_CORES=1");
-    // (the form of that translation)
-    hash.update(&1u32.to_le_bytes());
+    if cores {
+        hash.update(b"VICTORY_RT_CORES=1");
+        // (the form of that translation)
+        hash.update(&1u32.to_le_bytes());
+    }
+    if loops {
+        hash.update(b"VICTORY_LDS_LOOPS=1");
+    }
+    if wide {
+        hash.update(b"VICTORY_WAVE_WIDE_FOR");
+    }
     *hash.finalize().as_bytes()
 }
 

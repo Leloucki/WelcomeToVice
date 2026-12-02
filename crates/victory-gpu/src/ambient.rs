@@ -119,9 +119,10 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing.
+/// Whether the stand-in is on: set, the title's rays find nothing, and they are not
+/// answered from the voxels ([`crate::voxlight`]).
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    set() != Set::Off && !crate::pipeline::builder_runs() && !crate::voxlight::answering()
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -293,6 +294,29 @@ pub(crate) fn depth_beside() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_AMBIENT_DEPTH"))
 }
 
+/// Whether the stand-in goes only where the title marks the inside of a room
+/// (`VICTORY_AMBIENT_ROOMS=1`; off by default; `VICTORY_AB` can switch it): 1; `show`: 2,
+/// those points in red.
+///
+/// Outdoors by day the light without rays is the light with them (run LZ1, 1/12: the
+/// medians of two places 130 and 125, 159 and 158); raised and bounded by the estimate
+/// it is another.
+fn rooms() -> u32 {
+    if let Some(on) = crate::live::switch("VICTORY_AMBIENT_ROOMS") {
+        return u32::from(on);
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AMBIENT_ROOMS") {
+        return u32::from(on);
+    }
+    static SET: OnceLock<u32> = OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_AMBIENT_ROOMS").as_deref().map(str::trim) {
+        Ok("show") => 2,
+        Ok("1") => 1,
+        _ => 0,
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -309,7 +333,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -320,7 +344,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float lowest;
-    float mirror;
+    float mirror; uint rooms;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -481,12 +505,25 @@ void guard_reflect(uint3 at : SV_DispatchThreadID) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+// The scene's stencil plane, beside the depth: the title marks there what lies inside
+// a room.
+Texture2D<uint2> stencil : register(t1);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
+    if (rooms != 0) {
+        uint2 marks = stencil.Load(int3(p, 0));
+        bool inside = ((marks.x | marks.y) & 8) != 0;
+        if (rooms == 2) {
+            if (inside) light[p] = pack(float3(4.0, 0.0, 0.0));
+            return;
+        }
+        // Outdoors what the title's program left is the light the console has too.
+        if (!inside) return;
+    }
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
@@ -669,6 +706,8 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Its stencil plane, for the same, if the title's program reads it.
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -714,7 +753,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; 18];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -731,6 +770,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[15] = floor().to_bits();
     }
     words[16] = reflect_most().to_bits();
+    if role == Role::Resolve && views.stencil.is_some() {
+        words[17] = rooms();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -738,12 +780,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 18, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        l.SetComputeRootDescriptorTable(6, views.stencil.unwrap_or(views.depth));
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);

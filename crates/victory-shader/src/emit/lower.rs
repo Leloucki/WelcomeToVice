@@ -453,9 +453,19 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+    outside(st, lane_regions(st)?)
+}
+
+/// [`all_lane_blocks`], the block that ends a loop lanes leave one by one left out too: it
+/// runs again for the lanes still in the loop, while the others are past it.
+fn all_lane_blocks_in_step(st: &Structured) -> Option<Vec<bool>> {
+    outside(st, lane_regions_of(st, true)?)
+}
+
+fn outside(st: &Structured, regions: Vec<(usize, Vec<bool>)>) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions(st)? {
+    for (_, region) in regions {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -467,6 +477,12 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+    lane_regions_of(st, false)
+}
+
+/// [`lane_regions`]; `ends`: a branch that closes a loop belongs to its own region (it runs
+/// again for the lanes that stay).
+fn lane_regions_of(st: &Structured, ends: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -514,7 +530,7 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(ends && b == d) {
                 continue;
             }
             seen[b] = true;
@@ -2111,7 +2127,17 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, one_console_wave) {
+                        // (`VICTORY_LDS_LOOPS=1`: the meetings stand outside loops lanes leave
+                        // one by one, where that keeps the order too.)
+                        let in_step = (super::lds_loops() && s.lds_dwords > 0 && group > 32)
+                            .then(|| all_lane_blocks_in_step(x.st))
+                            .flatten()
+                            .filter(|step| *step != all)
+                            .and_then(|step| Some((lds_meetings(p, x.st, &step, one_console_wave)?, step)));
+                        if let Some((meet, step)) = in_step {
+                            lds_meet = Some((step, meet));
+                            lds_ok = true;
+                        } else if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, one_console_wave) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }

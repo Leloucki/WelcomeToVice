@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod voxlight;
 pub(crate) mod live;
 #[cfg(windows)]
 mod lightprobe;
@@ -45,6 +47,8 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+pub mod fence_wait;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
@@ -70,11 +74,25 @@ pub fn menu_open() -> bool {
     host::menu::open()
 }
 
-/// A pad's raw buttons (XInput's bits), for the settings menu; whether the
-/// title's pad must look idle.
+/// The pad `slot`'s raw buttons and left stick (as XInput has them), for the
+/// settings menu; whether the title's pad must look idle.
 #[cfg(windows)]
-pub fn menu_pad(buttons: u16) -> bool {
-    host::menu::pad(buttons)
+pub fn menu_pad(slot: usize, buttons: u16, x: i16, y: i16) -> bool {
+    host::menu::pad_and_stick(slot, buttons, x, y)
+}
+
+/// The mouse's wheel was turned over the title's window; whether the settings
+/// menu took it.
+#[cfg(windows)]
+pub fn menu_wheel(by: i32) -> bool {
+    host::menu::wheel(by)
+}
+
+/// What the next start's environment is to be, if the settings menu asked for
+/// the title to be closed and started again (none: it did not).
+#[cfg(windows)]
+pub fn menu_reopening() -> Option<Vec<(String, String)>> {
+    host::menu::reopening()
 }
 
 /// The settings menu has the player take a step (its jumps): the title is
@@ -221,7 +239,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    Later, Remapping, kernel_writing, use_later, title_memory_allocated, title_memory_low_watched, title_memory_freed, title_memory_given_up, title_memory_reading, title_memory_remapped,
+    title_memory_remapping, title_memory_remapping_now, title_memory_splitting, title_memory_touch, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

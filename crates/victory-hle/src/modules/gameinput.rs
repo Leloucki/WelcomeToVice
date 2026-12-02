@@ -1199,7 +1199,7 @@ mod host {
             self.empty_until[slot] = None;
             // The settings menu reads the pad first, and while it is shown
             // the title's looks idle.
-            let idle = victory_gpu::menu_pad(state.Gamepad.wButtons);
+            let idle = victory_gpu::menu_pad(slot, state.Gamepad.wButtons, state.Gamepad.sThumbLX, state.Gamepad.sThumbLY);
             #[allow(unused_mut)]
             let mut pad = if idle { PadState::default() } else { convert(&state.Gamepad) };
             if victory_gpu::menu_step() {

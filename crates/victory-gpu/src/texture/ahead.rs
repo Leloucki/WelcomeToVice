@@ -27,7 +27,7 @@ use crate::resource::HostTexture;
 /// here; it has run; one was recorded into a list.
 pub(crate) const NONE: u8 = 0;
 const PENDING: u8 = 1;
-const DONE: u8 = 2;
+pub(crate) const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
@@ -92,6 +92,13 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
+/// Whether as much is on its way as may be at a time: what comes next waits, or goes
+/// into a list.
+pub(crate) fn full() -> bool {
+    let most = if crate::residency::limited_host_ram() && !crate::draw::pass_beside() { 32 << 20 } else { MOST };
+    BYTES.load(Relaxed) >= most
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     workers()?;
     let turned_down = || {
@@ -105,12 +112,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
+        || full()
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
+        || copy.grown.load(Relaxed) && !crate::draw::pass_beside()
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -294,6 +300,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        // It took the place of one with fewer levels: the slots that show that one are
+        // made again.
+        if job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+        }
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());

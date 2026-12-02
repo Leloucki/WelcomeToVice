@@ -136,6 +136,24 @@ struct List {
     thin: thin::Front,
 }
 
+/// What a submission of `list` asks the write watch about
+/// ([`crate::host::asked_spans`]). The caller closed it, and nobody has it yet.
+#[cfg(windows)]
+fn to_ask(list: This) -> Vec<(usize, usize)> {
+    // SAFETY: one of our lists, as above.
+    let list = unsafe { &*list.cast::<List>() };
+    crate::host::asked_spans(list.earlier.iter().map(|part| &part.host).chain(list.host.iter()))
+}
+
+/// The ranges a submission of `list` refreshes of copies only read
+/// ([`crate::host::refreshed_ahead`]). As for [`to_ask`].
+#[cfg(windows)]
+fn to_refresh(list: This) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    // SAFETY: one of our lists, as above.
+    let list = unsafe { &*list.cast::<List>() };
+    crate::host::refreshed_ahead(list.earlier.iter().map(|part| &part.host).chain(list.host.iter()))
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 #[cfg(windows)]
@@ -152,12 +170,14 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::copystat::record_times().then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    if let Some(started) = started {
+        crate::copystat::recorded(started);
+    }
 }
 
 /// Something of ours recorded into the host list of title list `this` set
@@ -2100,6 +2120,14 @@ impl ValueWait {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    /// The value there now (its low half for a 32-bit wait), if it can be read.
+    #[cfg(windows)]
+    pub(crate) fn raw(&self) -> Option<u64> {
+        let (address, bytes) = self.place();
+        let mut raw = [0u8; 8];
+        (address != 0 && crate::host::read_into(address as *const u8, &mut raw[..bytes])).then(|| u64::from_le_bytes(raw))
     }
 
     /// Where the value waited for is: address and bytes.

@@ -1197,6 +1197,18 @@ pub(crate) struct HostTexture {
     flags: u32,
 }
 
+#[cfg(windows)]
+impl HostTexture {
+    /// Nothing was put in it, and no list brings anything (one on its way on the
+    /// copy queue counts as nothing: who asked for it shows it when it has run).
+    pub(crate) fn unfilled(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ahead.load(Relaxed) < crate::texture::ahead::DONE
+            && self.prefilled.load(Relaxed) == 0
+            && self.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
 #[cfg(windows)]
@@ -1354,7 +1366,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     if first == 0 || !held_only() {
         return placed_bytes(desc);
     }
-    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
+    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>, crate::host::Quick>;
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
@@ -2667,6 +2679,89 @@ pub(crate) fn orphans_go() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ORPHANS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_ORPHANS_THREAD=1` (with [`orphans_go`]; off by default): the
+/// thread that finds them ([`find_orphans`]) lets them go too, not the thread
+/// that submits. That one has a millisecond a look for them
+/// (`VICTORY_SWEEP_MS`), 50 to 150 a second, and at the end of a run of nine
+/// minutes to the city and back 22,000 were found and waited while textures
+/// were refused for want of room. What protects a texture is the same: nothing
+/// asked for it for [`ORPHAN_MS`], no list and no slot holds it, and it goes
+/// once the submissions running now have finished (`crate::host::retire`).
+#[cfg(windows)]
+fn orphans_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ORPHANS_THREAD").is_some_and(|v| v == "1"))
+}
+
+/// Lets the host copies `found` ([`find_orphans`]) go, some at a time: the
+/// table is free in between.
+#[cfg(windows)]
+fn let_go_orphans(found: &[usize]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    const AT_A_TIME: usize = 16;
+    for some in found.chunks(AT_A_TIME) {
+        let mut gone = Vec::with_capacity(AT_A_TIME);
+        {
+            let mut all = copied();
+            for &at in some {
+                if !all.contains(&at) {
+                    continue;
+                }
+                // SAFETY: a texture leaves the table before it is freed, under
+                // the lock held here (`Drop for Resource`).
+                let r = unsafe { &*(at as *const Resource) };
+                if !fills(&r.desc)
+                    || !r.host.placed.load(Relaxed)
+                    || !crate::host::long_ago(r.host.used.load(Relaxed), ORPHAN_MS, IDLE_FRAMES)
+                    || crate::texture::host_wrote(at)
+                    || !memory_gone(r.data().cast_const())
+                {
+                    continue;
+                }
+                let taken = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(r.host.used.load(Relaxed), ORPHAN_MS, IDLE_FRAMES)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                    });
+                    if idle {
+                        // (As in [`let_go_idle`].)
+                        crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        made.take()
+                    } else {
+                        None
+                    }
+                };
+                let Some((host, _)) = taken else {
+                    ORPHANED[4].fetch_add(1, Relaxed);
+                    continue;
+                };
+                // (One made meanwhile is put in when the table is let go.)
+                all.remove(&at);
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                ORPHANED[2].fetch_add(1, Relaxed);
+                ORPHANED[3].fetch_add(host.bytes, Relaxed);
+                gone.push((at, host));
+            }
+        }
+        if let Some(&(first, _)) = gone.first() {
+            let (n, bytes) = (gone.len(), gone.iter().map(|g| g.1.bytes).sum::<u64>());
+            crate::host::trail(|| {
+                format!("orphans: {n} host copies of textures whose title memory is gone let go ({} KiB); the first: title texture {first:#x}", bytes >> 10)
+            });
+        }
+        for (_, host) in gone {
+            crate::host::retire(host);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
+}
+
 /// How long a texture whose title memory is gone must have been idle
 /// ([`orphans_go`]), in milliseconds.
 #[cfg(windows)]
@@ -2733,6 +2828,10 @@ pub(crate) fn find_orphans() {
     }
     ORPHANED[0].store(found.len() as u64, Relaxed);
     ORPHANED[1].store(began.elapsed().as_millis() as u64, Relaxed);
+    if orphans_thread() {
+        let_go_orphans(&found);
+        return;
+    }
     *ORPHANS.lock().unwrap_or_else(|e| e.into_inner()) = found;
 }
 
@@ -3612,6 +3711,43 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// What this thread found in [`PLACED_TEXTURES`], which keeps what it was given
+/// (`VICTORY_HOT_CACHES=1`): asked for every view of a placed texture of every
+/// table, under one lock for all the threads that record.
+#[cfg(windows)]
+#[derive(Default)]
+struct FoundPlaced(Vec<(u64, [u32; 14], usize)>);
+
+#[cfg(windows)]
+impl FoundPlaced {
+    const PLACES: usize = 4096;
+
+    fn place(address: u64, desc: &[u32; 14]) -> usize {
+        let mut h = address;
+        for pair in desc.chunks_exact(2) {
+            h = (h ^ (u64::from(pair[0]) | u64::from(pair[1]) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h ^= h >> 29;
+        }
+        (h >> 40) as usize % Self::PLACES
+    }
+
+    fn get(&self, address: u64, desc: &[u32; 14]) -> Option<usize> {
+        self.0.get(Self::place(address, desc)).filter(|e| e.2 != 0 && e.0 == address && e.1 == *desc).map(|e| e.2)
+    }
+
+    fn put(&mut self, address: u64, desc: &[u32; 14], found: usize) {
+        if self.0.is_empty() {
+            self.0.resize(Self::PLACES, (0, [0; 14], 0));
+        }
+        self.0[Self::place(address, desc)] = (address, *desc, found);
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static FOUND_PLACED: std::cell::RefCell<FoundPlaced> = const { std::cell::RefCell::new(FoundPlaced(Vec::new())) };
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
 #[cfg(windows)]
@@ -3714,6 +3850,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    let caches = crate::descriptor::host::hot_caches();
+    if caches && let Some(found) = FOUND_PLACED.with(|f| f.borrow().get(address, desc)) {
+        return Some(found as This);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
@@ -3732,6 +3872,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        if caches {
+            FOUND_PLACED.with(|f| f.borrow_mut().put(address, desc, r));
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.

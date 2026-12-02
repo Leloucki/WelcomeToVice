@@ -238,6 +238,25 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    put_icon(hwnd);
+}
+
+/// Puts our program's icon (its first resource, if it was built with one) on
+/// the title's window: a console's has none.
+fn put_icon(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    for (kind, size) in [(wm::ICON_SMALL, wm::SM_CXSMICON), (wm::ICON_BIG, wm::SM_CXICON)] {
+        // SAFETY: a resource of our program by its number, shared (the system
+        // keeps it); the message goes to the system's own procedure, past the
+        // title's.
+        unsafe {
+            let n = wm::GetSystemMetrics(size);
+            let icon = wm::LoadImageW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1), wm::IMAGE_ICON, n, n, wm::LR_SHARED);
+            if !icon.is_null() {
+                wm::DefWindowProcW(hwnd, wm::WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
 }
 
 extern "system" fn window_proc(
@@ -249,7 +268,14 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+        // (The settings menu may have asked for the title to be started again.)
+        match victory_gpu::menu_reopening() {
+            Some(env) => {
+                let again = move || relaunch_with(std::env::args_os().skip(1).collect(), env);
+                end_title("closed to be started again", Box::new(again));
+            }
+            None => end_title("window closed", Box::new(|| {})),
+        }
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -260,6 +286,15 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // Over the settings menu the wheel is its own, and the pointer an arrow.
+    if message == wm::WM_MOUSEWHEEL && victory_gpu::menu_wheel(i32::from((wparam >> 16) as i16)) {
+        return 0;
+    }
+    if message == wm::WM_SETCURSOR && lparam as u32 & 0xFFFF == wm::HTCLIENT && victory_gpu::menu_open() {
+        // SAFETY: a cursor of the system's.
+        unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        return 1;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -327,6 +362,12 @@ const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
 /// Starts `victory` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    relaunch_with(args, Vec::new());
+}
+
+/// [`relaunch`] with variables of the environment set anew (an empty value:
+/// not set).
+fn relaunch_with(args: Vec<std::ffi::OsString>, env: Vec<(String, String)>) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -344,6 +385,9 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        for (name, value) in &env {
+            if value.is_empty() { command.env_remove(name) } else { command.env(name, value) };
+        }
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }

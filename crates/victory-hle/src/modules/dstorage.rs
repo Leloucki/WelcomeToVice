@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -750,6 +749,14 @@ pub(crate) mod stream_log {
         }
     }
 
+    /// A mapping call of the title's: which, where, pages, the first page (or
+    /// where it is copied from); the calling thread.
+    pub(crate) fn mapped(what: char, at: usize, pages: usize, first: usize) {
+        // SAFETY: a plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        line(format_args!("{what}\t{}\t{thread}\t{at:x}\t{pages}\t{first:x}", now()));
+    }
+
     pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
         if !on() {
             return;
@@ -810,7 +817,8 @@ fn workers_asked(v: Option<&str>) -> Option<usize> {
 
 fn work(scheduler: &'static Scheduler) {
     static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
-    let mut priority = *PRIORITY.get_or_init(|| world_priority(std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().as_deref()));
+    let asked_priority = *PRIORITY.get_or_init(|| world_priority(std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().as_deref()));
+    let mut priority_set = 0i32;
     let mut lanes = scheduler.lock();
     loop {
         // (Whoever finishes goes on with the next one itself.)
@@ -825,14 +833,16 @@ fn work(scheduler: &'static Scheduler) {
         };
         lanes.at_work += 1;
         drop(lanes);
-        if priority.is_some()
-            && victory_gpu::in_world()
-            && let Some(p) = priority.take()
-        {
+        let want = match asked_priority {
+            Some(p) if victory_gpu::in_world() && !matches!(victory_gpu::ab_pick("VICTORY_DSTORAGE_PRIORITY"), Some(false)) => p,
+            _ => 0,
+        };
+        if want != priority_set {
+            priority_set = want;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                SetThreadPriority(GetCurrentThread(), p);
+                SetThreadPriority(GetCurrentThread(), want);
             }
         }
         let started = std::time::Instant::now();
@@ -1468,7 +1478,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        Source::Unpacked(packed)
     } else {
         source
     };
@@ -1661,16 +1671,74 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Memory(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut kept = Kept::take(size);
+    read_into(request, &mut kept.0[..size])?;
+    Ok(Source::Read(kept, size))
+}
+
+/// A compressed request's bytes: where they are, or as read.
+enum Source {
+    Memory(&'static [u8]),
+    Read(Kept, usize),
+    Unpacked(Vec<u8>),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Memory(bytes) => bytes,
+            Source::Read(kept, size) => &kept.0[..*size],
+            Source::Unpacked(bytes) => bytes,
+        }
+    }
+}
+
+/// Memory a worker reads into, used again by its next request
+/// (`VICTORY_DSTORAGE_KEEP=1`; off by default: memory of its own, zeroed, for
+/// each). From about 512 KiB on that was fresh pages of the host's each time,
+/// a fault for each 4 KiB of them.
+struct Kept(Vec<u8>);
+
+thread_local! {
+    static KEPT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+impl Kept {
+    /// What a worker keeps at most.
+    const MOST: usize = 8 << 20;
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_KEEP").is_some_and(|v| v == "1"))
+    }
+
+    fn take(size: usize) -> Kept {
+        if !Kept::on() {
+            return Kept(vec![0; size]);
+        }
+        let mut bytes = KEPT.take();
+        if bytes.len() < size {
+            // (Zeroed the first time alone.)
+            bytes.resize(size.next_power_of_two().min(size.max(Kept::MOST)), 0);
+        }
+        Kept(bytes)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if Kept::on() && self.0.len() <= Kept::MOST {
+            KEPT.set(std::mem::take(&mut self.0));
+        }
+    }
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.

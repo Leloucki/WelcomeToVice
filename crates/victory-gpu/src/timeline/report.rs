@@ -258,6 +258,9 @@ pub(super) struct Trace {
     /// The submissions, by the fence's value.
     pub(super) runs: Vec<Run>,
     pub(super) frames: Vec<(u64, u32)>,
+    /// Where events were, and the places' names so far ([`Trace::site`]).
+    pub(super) stacks: Vec<[usize; DEPTH]>,
+    sites: std::cell::RefCell<HashMap<usize, String>>,
 }
 
 impl Trace {
@@ -271,6 +274,8 @@ impl Trace {
             wakes: HashMap::new(),
             runs: Vec::new(),
             frames: Vec::new(),
+            stacks: Vec::new(),
+            sites: Default::default(),
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
@@ -420,6 +425,103 @@ impl Trace {
         }
         out.retain(|p| p.from < p.to);
         out
+    }
+
+    /// Where an event was: the innermost places that are ours or the title's, as
+    /// module and offset.
+    fn site(&self, event: &Event) -> String {
+        let Some(stack) = (event.stack as usize).checked_sub(1).and_then(|s| self.stacks.get(s)) else {
+            return String::new();
+        };
+        let mut sites = self.sites.borrow_mut();
+        let mut out = String::new();
+        let mut n = 0;
+        for &address in stack.iter().take_while(|a| **a != 0) {
+            let name = sites.entry(address).or_insert_with(|| {
+                let (file, at, ours) = Names::module(address);
+                if ours || file.starts_with("victory-image") { format!("{}{at:x}", if ours { "v+" } else { "j+" }) } else { String::new() }
+            });
+            if !name.is_empty() {
+                out.push(' ');
+                out.push_str(name);
+                n += 1;
+                if n == 8 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// `[from, to)` of `thread`, by what it did and, for its waits, by what
+    /// the thread that ended each did while it lasted (or the card, and so on).
+    /// Unlike [`Trace::chain`] it comes back to the thread where its wait
+    /// began: who holds a lock for a moment is not to blame for what it did
+    /// before that.
+    pub(super) fn blame(&self, thread: u32, from: u64, to: u64, depth: u32, out: &mut Vec<Part>) {
+        if from >= to {
+            return;
+        }
+        let waits = self.waits.get(&thread).map_or(&[][..], |w| w);
+        let mut t = to;
+        // (The one under way at `to` too.)
+        let first = waits.partition_point(|w| w.t1 <= from);
+        let last = (waits.partition_point(|w| w.t1 < to) + 1).clamp(first, waits.len());
+        for w in waits[first..last].iter().rev() {
+            if w.t0 >= t {
+                continue;
+            }
+            let (a, b) = (w.t0.max(from), w.t1.min(t));
+            if a >= b {
+                continue;
+            }
+            self.doing(thread, b, t, out);
+            self.blame_wait(thread, w, a, b, depth, out);
+            t = a;
+            if t <= from {
+                return;
+            }
+        }
+        self.doing(thread, from, t, out);
+    }
+
+    fn blame_wait(&self, thread: u32, w: &Wait, a: u64, b: u64, depth: u32, out: &mut Vec<Part>) {
+        let name = self.events[w.event].name;
+        let part = |from: u64, to: u64, cause: String| Part { from, to, thread, cause };
+        if depth == 0 {
+            out.push(part(a, b, format!("waits of waits of waits ({name})")));
+            return;
+        }
+        if w.fence != 0 && w.fence != COPY_QUEUE {
+            let before = out.len();
+            match self.card(w.fence, b, a, out) {
+                Some((sender, at)) if at < b => {
+                    // (What it did before it was sent.)
+                    self.blame(sender, a, at.max(a), depth - 1, out);
+                    return;
+                }
+                None => return,
+                Some(_) => out.truncate(before),
+            }
+        }
+        match self.waker(thread, w) {
+            Some((other, at)) if w.fence == 0 => {
+                let at = at.clamp(a, b);
+                if at < b {
+                    out.push(part(at, b, "woken, not running yet".into()));
+                }
+                self.blame(other, a, at, depth - 1, out);
+            }
+            _ => {
+                let cause = match w.fence {
+                    0 if ms(b - a) >= 1.0 => format!("a wait nobody seen here ended ({name}) at{}", self.site(&self.events[w.event])),
+                    0 => format!("a wait nobody seen here ended ({name})"),
+                    COPY_QUEUE => "the card's copy queue".into(),
+                    _ => "the card (no times of it)".into(),
+                };
+                out.push(part(a, b, cause));
+            }
+        }
     }
 
     /// The card's part of a chain: it reached `fence` by `t`. Back through
@@ -771,6 +873,56 @@ pub(super) fn chrome(
 }
 
 /// Writes both files.
+/// Of each frame what its present came out of, by cause, added to `file`
+/// (`VICTORY_TIMELINE_LIGHT`): a line with when it ended (seconds since 1970),
+/// its milliseconds and the presenting thread, then the causes.
+pub(super) fn write_light(file: &std::path::Path, data: Data, after: &Threads, stamps: Vec<(u64, u64)>) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let now_ticks = super::record::ticks();
+    let lost = data.lost;
+    let mut trace = Trace::new(data.events, &stamps);
+    trace.stacks = data.stacks;
+    let label = |id: u32| match (id, after.all.get(&id)) {
+        (0, _) => "the card".to_string(),
+        (_, Some((_, name, _))) if !name.is_empty() => name.clone(),
+        (_, Some(_)) => format!("title {id}"),
+        _ => "a thread gone".into(),
+    };
+    let mut text = String::new();
+    let paged = |t: u64| trace.events.iter().find(|e| e.kind == Kind::Frame && e.t1 == t).map_or((0, 0), |e| (e.a, e.b));
+    for pair in trace.frames.windows(2) {
+        let chain = trace.chain(pair[1].1, pair[1].0, pair[0].0);
+        let at = now - now_ticks.saturating_sub(pair[1].0) as f64 / frequency() as f64;
+        let ((a0, b0), (a1, b1)) = (paged(pair[0].0), paged(pair[1].0));
+        let _ = writeln!(
+            text,
+            "F {at:.3} {:.2} {} {lost} {} {} {} {}",
+            ms(pair[1].0 - pair[0].0),
+            label(pair[1].1).replace(' ', "_"),
+            ((a1 & 0xffff_ffff) as u32).wrapping_sub((a0 & 0xffff_ffff) as u32),
+            ((a1 >> 32) as u32).wrapping_sub((a0 >> 32) as u32),
+            ((b1 >> 32) as u32).wrapping_sub((b0 >> 32) as u32),
+            (b1 & 0xffff_ffff) / 256
+        );
+        for (cause, sum) in by_cause(&chain, &label).into_iter().take(40) {
+            let _ = writeln!(text, " {:.2} {cause}", ms(sum));
+        }
+        let mut blamed = Vec::new();
+        trace.blame(pair[1].1, pair[0].0, pair[1].0, 12, &mut blamed);
+        for (cause, sum) in by_cause(&blamed, &label).into_iter().take(40) {
+            let _ = writeln!(text, "B {:.2} {cause}", ms(sum));
+        }
+    }
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file.with_extension("frames.txt"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    if let Err(e) = written {
+        tracing::warn!(error = %e, file = %file.display(), "the timeline could not be written");
+    }
+}
+
 pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);

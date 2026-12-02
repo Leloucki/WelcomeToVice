@@ -147,9 +147,14 @@ pub struct Ctx {
     pub warmed: String,
 }
 
+/// The engine's program.
+const GAME: [&str; 2] = ["WelcomeToViceGame.exe", "victory.exe"];
+
 impl Ctx {
+    /// The engine: under its new name, or the one an older source builds.
     pub fn victory(&self) -> PathBuf {
-        self.root.join(r"target\diag\victory.exe")
+        let of = |name: &str| self.root.join(r"target\diag").join(name);
+        GAME.iter().map(|n| of(n)).find(|p| p.is_file()).unwrap_or_else(|| of(GAME[0]))
     }
     pub fn settle(&mut self) {
         self.all = settings::effective(&self.base, &self.over, self.card.nvidia, self.sdk.as_deref());
@@ -477,7 +482,7 @@ impl Worker {
         self.ctx.victory().is_file() || self.bad("Falta compilar o programa.")
     }
     fn free(&self) -> bool {
-        let now = pc::running(&["victory.exe", "cargo.exe", "rustc.exe"]);
+        let now = pc::running(&[GAME[0], GAME[1], "cargo.exe", "rustc.exe"]);
         now.is_empty() || self.bad(format!("Já está rodando: {}. Um processo pesado de cada vez.", now.join(", ")))
     }
 
@@ -558,6 +563,10 @@ impl Worker {
             Ok(copy) => command.stdout(out).stderr(copy).stdin(Stdio::null()).status(),
             Err(e) => Err(e),
         };
+        // (Its F1 menu may close it to start it again: a new process goes on where this one ended.)
+        while status.is_ok() && !pc::running(&GAME).is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         match status {
             Ok(s) if s.success() => self.say(Kind::Good, format!("O jogo fechou depois de {}.", took(began))),
             Ok(s) => self.say(
@@ -566,7 +575,7 @@ impl Worker {
             ),
             Err(e) => return self.bad(format!("O jogo não abriu: {e}")),
         }
-        if pc::running(&["victory.exe"]).is_empty()
+        if pc::running(&GAME).is_empty()
             && self.ctx.known()
             && !self.ctx.warm_ready()
             && self.shared.ask("Preparar agora as pipelines desta partida?\n\nEvita engasgos na próxima.")

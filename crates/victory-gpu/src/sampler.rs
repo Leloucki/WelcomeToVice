@@ -47,6 +47,7 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
+        let step = if aniso { step_asked() } else { 0.0 };
         let min_lod = finite_lod(self.min_lod, 0.0);
         // Without a mip filter the console clamps sampling to `min_lod`.
         let max_lod = if self.mip == 0 {
@@ -60,9 +61,9 @@ impl Fields {
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
             MipLODBias: if self.bias.is_nan() {
-                0.0
+                step
             } else {
-                self.bias
+                (self.bias + step)
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
             MaxAnisotropy: if aniso {
@@ -80,6 +81,21 @@ impl Fields {
             MaxLOD: max_lod,
         }
     }
+}
+
+/// A step toward finer (below 0) or coarser levels of the surfaces' textures,
+/// as the settings menu asks for it (`VICTORY_MIP_BIAS`, -3 to 3). Only of
+/// samplers that filter along a slant: the surfaces'.
+fn step_asked() -> f32 {
+    static ASKED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = std::env::var("VICTORY_MIP_BIAS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+        let step = asked.unwrap_or(0.0).clamp(-3.0, 3.0);
+        if step != 0.0 {
+            tracing::info!(step, "the textures' levels are the settings menu's (VICTORY_MIP_BIAS)");
+        }
+        step
+    })
 }
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.

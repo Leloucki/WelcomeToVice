@@ -134,7 +134,7 @@ static IMAGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// The return addresses in the title's image on this thread's stack, up to
 /// three, as offsets into it (finding the image on the first call).
-fn callers() -> String {
+pub(crate) fn callers() -> String {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     let mut frames = [std::ptr::null_mut(); 48];
     // SAFETY: room for 48 frames.
@@ -148,7 +148,7 @@ fn callers() -> String {
         let (base, len) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
         if base != 0 && (base..base + len).contains(&at) {
             out.push(format!("+{:#x}", at - base));
-            if out.len() == 3 {
+            if out.len() == 6 {
                 break;
             }
         }

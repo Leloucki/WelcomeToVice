@@ -155,7 +155,7 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>, crate::host::Quick>>> = Mutex::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -179,7 +179,7 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>, crate::host::Quick>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -206,7 +206,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
+        let map = map.get_or_insert_with(HashMap::default);
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
@@ -564,7 +564,7 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize, crate::host::Quick>>> = Mutex::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -1358,6 +1358,7 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
+        crate::watch::mapping_needed(start, size);
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
@@ -1444,7 +1445,18 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
-        if !committed(self.memory, size) {
+        // Through another view of the same pages, which stays while `_mapped` is
+        // held: all of it is there then (`crate::inplace::beside_read`).
+        let beside = (crate::inplace::read_beside() && !through_copy())
+            .then(|| crate::inplace::beside_read(self.memory as usize, size))
+            .flatten();
+        if crate::inplace::read_beside() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let k = if beside.is_some() { 2 } else { 4 };
+            crate::inplace::READ[k].fetch_add(1, Relaxed);
+            crate::inplace::READ[k + 1].fetch_add(size as u64, Relaxed);
+        }
+        if beside.is_none() && !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -1460,7 +1472,7 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                crate::host::copy_title(read.as_mut_ptr(), self.memory, size);
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1500,7 +1512,7 @@ impl Staging {
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
-        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        let tiled = unsafe { std::slice::from_raw_parts(beside.map_or(self.memory, |at| at as *const u8), size) };
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1679,6 +1691,179 @@ pub(crate) fn unstage(resource: This) {
     }
 }
 
+/// Whether a texture picked by index is fingerprinted before its upload reads
+/// it (`VICTORY_PRINT_FIRST=1`; off by default). Fingerprinted after it, what the
+/// title wrote in between was taken for uploaded: the looks afterwards found
+/// nothing changed, and the copy kept what it had for as long as the title left
+/// the texture alone.
+pub(crate) fn print_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRINT_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// The memory an upload of `resource`'s levels from `first` on would read, and
+/// its fingerprint now ([`print_first`]).
+pub(crate) fn printed_before(resource: This, first: u32) -> Option<(u64, u64, u64)> {
+    if !print_first() {
+        return None;
+    }
+    let base = crate::resource::made_copy(resource)?.base;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    let (at, len) = (memory as u64, layout.bytes_from(crate::resource::read_from(layout, first).max(base)));
+    Some((at, len, fingerprint(at, len)))
+}
+
+/// Since the start: fingerprints taken before an upload, and of them those that
+/// were not the memory's any more right after it (what [`print_first`] is for).
+pub(crate) static PRINTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The fingerprint to look again by of `[at, at + len)`, just uploaded: the one
+/// taken `before` it if that was of this memory.
+pub(crate) fn print_of(at: u64, len: u64, before: Option<(u64, u64, u64)>) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match before {
+        Some((a, l, print)) if (a, l) == (at, len) => {
+            PRINTED[0].fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if fingerprint(at, len) != print {
+                let n = PRINTED[1].fetch_add(1, Relaxed) + 1;
+                if n <= 20 || n.is_multiple_of(500) {
+                    tracing::info!(
+                        address = format_args!("{at:#x}"),
+                        bytes = len,
+                        so_far = n,
+                        of = PRINTED[0].load(Relaxed),
+                        "a texture's memory changed while it was read for its upload (VICTORY_PRINT_FIRST)"
+                    );
+                }
+            }
+            print
+        }
+        Some(_) => {
+            PRINTED[2].fetch_add(1, Relaxed);
+            fingerprint(at, len)
+        }
+        None => fingerprint(at, len),
+    }
+}
+
+/// Diagnostics (`VICTORY_TEXTURE_AUDIT=<s>[a|f|r][,..]`): that many seconds after the
+/// world came on the screen every texture picked by index is looked at again, whole
+/// (`a`), uploaded again whether it changed or not (`f`), or its slot made anew first
+/// (`r`). Those found other than their copies are told of.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod audit {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    static FORCED: AtomicU64 = AtomicU64::new(0);
+    /// Looked at and the same, other, other and the copy's was all zeros.
+    static FOUND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    fn asked() -> &'static [(f32, u8)] {
+        static ASKED: OnceLock<Vec<(f32, u8)>> = OnceLock::new();
+        ASKED.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_AUDIT").map_or_else(
+                |_| Vec::new(),
+                |text| {
+                    text.split(',')
+                        .filter_map(|part| {
+                            let part = part.trim();
+                            let how = part.bytes().last().filter(u8::is_ascii_alphabetic).unwrap_or(b'a');
+                            part.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().ok().map(|at| (at, how))
+                        })
+                        .collect()
+                },
+            )
+        })
+    }
+
+    /// The audit due now.
+    pub(crate) fn due(frame: u64) -> Option<u8> {
+        static SINCE: OnceLock<std::time::Instant> = OnceLock::new();
+        if asked().is_empty() || !crate::host::menu::in_world() {
+            return None;
+        }
+        let since = SINCE.get_or_init(std::time::Instant::now);
+        let &(at, how) = asked().get(NEXT.load(Relaxed))?;
+        if since.elapsed().as_secs_f32() < at {
+            return None;
+        }
+        NEXT.fetch_add(1, Relaxed);
+        tracing::info!(how = %char::from(how), frame, "texture audit: all textures picked by index are due; so far {:?} (same, other, other with zeros held)", FOUND.each_ref().map(|n| n.load(Relaxed)));
+        UNTIL.store(frame + 900, Relaxed);
+        if how != b'a' {
+            FORCED.store(frame + 900, Relaxed);
+        }
+        Some(how)
+    }
+
+    pub(crate) fn on() -> bool {
+        !asked().is_empty() && crate::frame::current() < UNTIL.load(Relaxed)
+    }
+
+    pub(crate) fn forced() -> bool {
+        !asked().is_empty() && crate::frame::current() < FORCED.load(Relaxed)
+    }
+
+    /// What `resource`'s memory holds now against what its copy was filled from, of the
+    /// levels from `first` on: the first level the copy was filled from, whether it is the
+    /// same, whether the copy was filled from zeros, the bytes and how many of its pages
+    /// are zeros now. `None`: not known.
+    pub(crate) fn verify(resource: super::This, first: u32) -> Option<(u32, bool, bool, usize, usize)> {
+        let copy = crate::resource::made_copy(resource)?;
+        let (from, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let (memory, desc) = crate::resource::texture_memory(resource)?;
+        let layout = crate::resource::texture_layout(&desc)?;
+        let layout = &layout.planes[0].layout;
+        let _ = first;
+        let size = layout.bytes_from(from) as usize;
+        super::with_read(size, |read| {
+            if crate::host::read_there(memory, read) == 0 {
+                return None;
+            }
+            let same = super::digest(read) == held;
+            let zeros = !same && super::digest(&vec![0u8; size]) == held;
+            let pages = read.chunks(4096).filter(|p| p.iter().all(|&b| b == 0)).count();
+            Some((from, same, zeros, size, pages))
+        })
+    }
+
+    /// A whole look at a texture: what its memory holds now (`read`) against what its
+    /// copy was filled from.
+    pub(crate) fn look(memory: u64, words: &str, from: u32, first: u32, read: &[u8], now: super::Digest, held: super::Digest) {
+        if now == held {
+            let n = FOUND[0].fetch_add(1, Relaxed) + 1;
+            if n.is_multiple_of(5000) {
+                tracing::info!("texture audit: {n} the same so far, {} other", FOUND[1].load(Relaxed));
+            }
+            return;
+        }
+        let zeros = super::digest(&vec![0u8; read.len()]) == held;
+        if zeros {
+            FOUND[2].fetch_add(1, Relaxed);
+        }
+        let n = FOUND[1].fetch_add(1, Relaxed) + 1;
+        if n <= 1500 {
+            let pages = read.chunks(4096).filter(|p| p.iter().all(|&b| b == 0)).count();
+            tracing::info!(
+                at = format_args!("{memory:#x}"),
+                bytes = read.len(),
+                from,
+                first,
+                held_zeros = zeros,
+                zero_pages_now = pages,
+                pages = read.len().div_ceil(4096),
+                "texture audit: not what its copy was filled from: {words}"
+            );
+        }
+    }
+}
+
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1692,6 +1877,12 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    /// `VICTORY_PRINT_FINE=1` (off by default): twelve pieces of 4 KiB spread
+    /// over it, in place of the three windows: what streams in comes in
+    /// pieces of 64 KiB, and one missing between the windows was not seen.
+    const FINE: (usize, usize) = (12, 4 << 10);
+    static SPREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let spread = *SPREAD.get_or_init(|| std::env::var_os("VICTORY_PRINT_FINE").is_some_and(|v| v == "1"));
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     thread_local! {
@@ -1704,11 +1895,15 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            crate::host::copy_title(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
             take(0, len);
+        } else if spread {
+            for n in 0..FINE.0 {
+                take(((len - FINE.1) / (FINE.0 - 1) * n) & !0xfff, FINE.1);
+            }
         } else {
             take(0, WINDOW);
             take((len / 2) & !0xfff, WINDOW);
@@ -1774,6 +1969,12 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let same = with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if audit::on() {
+            let now = digest(read);
+            audit::look(memory as u64, &format!("{desc:?}"), from, first, read, now, held);
+            return now == held && !audit::forced();
         }
         digest(read) == held
     });
@@ -1989,7 +2190,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(HashMap::default);
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial

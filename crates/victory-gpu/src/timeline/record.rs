@@ -241,7 +241,8 @@ pub(crate) fn called(took: std::time::Duration) {
         run.set((t0, t1, 1, inside));
     });
     if micros(inside) >= DEEP {
-        put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack());
+        let stack = if micros(inside) >= deep() { stack() } else { 0 };
+        put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack);
     }
 }
 
@@ -266,12 +267,23 @@ impl Drop for CardWait {
     }
 }
 
+/// This thread stood since `t0` at what `name` says; nobody ended that.
+pub(super) fn stood(name: &'static str, t0: u64) {
+    put(Kind::Wait, name, (t0, ticks()), 0, 0, 0);
+}
+
+/// Waits of so long (microseconds) are kept with where they were: fewer where
+/// only a frame's causes are asked for, for as long as that lasts.
+fn deep() -> u64 {
+    if light() { 500 } else { DEEP }
+}
+
 /// This thread waited on `object` with `name` since `t0`.
 pub(super) fn waited(name: &'static str, object: u64, t0: u64) {
     let t1 = ticks();
     let us = micros(t1 - t0);
     if us >= 2 {
-        let stack = if us >= DEEP { stack() } else { 0 };
+        let stack = if us >= deep() { stack() } else { 0 };
         put(Kind::Wait, name, (t0, t1), object, CARD.with(Cell::get), stack);
     }
 }
@@ -489,6 +501,20 @@ pub(super) fn wanted() -> bool {
     asked().is_some()
 }
 
+/// `VICTORY_TIMELINE_LIGHT=1`: of each frame only what its present came out
+/// of, by cause, added to one text file.
+fn light() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMELINE_LIGHT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_TIMELINE_EVERY=<s>`: after the last recording asked for, another
+/// so many seconds after each.
+fn every() -> Option<f64> {
+    static EVERY: OnceLock<Option<f64>> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_TIMELINE_EVERY").ok().and_then(|v| v.trim().parse().ok()))
+}
+
 /// Where the recording is.
 struct Stage {
     ready: bool,
@@ -498,6 +524,8 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// When the last recording was written.
+    ended: f64,
 }
 
 /// The title's present came back.
@@ -512,10 +540,13 @@ pub(crate) fn presented() {
         made: 0,
         writing: false,
         before: None,
+        ended: 0.0,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
-        return;
+    let after = match (asked.after.get(stage.made), every()) {
+        (Some(&after), _) => after,
+        (None, Some(every)) => stage.ended + every,
+        (None, None) => return,
     };
     if stage.writing || asked.started.elapsed().as_secs_f64() < after {
         return;
@@ -531,8 +562,14 @@ pub(crate) fn presented() {
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        if !light() {
+            tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        }
         begin();
+        if light() {
+            frame();
+            return;
+        }
         if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
@@ -556,14 +593,24 @@ pub(crate) fn presented() {
     };
     drop(stage);
     let write = move || {
+        if light() {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+            // SAFETY: a plain call on this thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+        }
         let after = super::report::Threads::now();
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
         let data = end();
-        super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
+        if light() {
+            super::report::write_light(&asked.file, data, &after, crate::host::timeline_stamps());
+        } else {
+            super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
+        }
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
+        stage.ended = asked.started.elapsed().as_secs_f64();
         stage.made += 1;
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
@@ -571,10 +618,36 @@ pub(crate) fn presented() {
     }
 }
 
+/// Pages the system read from disk for faults (the reads, the pages), faults of
+/// this process, MB free: packed into two words.
+fn paging() -> (u64, u64) {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: i32, out: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    /// `SystemPerformanceInformation`.
+    const PERFORMANCE: i32 = 2;
+    let mut words = [0u32; 256];
+    // SAFETY: a buffer of that many bytes.
+    unsafe { NtQuerySystemInformation(PERFORMANCE, words.as_mut_ptr().cast(), 1024, std::ptr::null_mut()) };
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    // SAFETY: plain data; a sized structure of ours.
+    let faults = unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut counters, counters.cb);
+        counters.PageFaultCount
+    };
+    // (Pages read at byte 80, the reads at 84, the pages available at 44.)
+    let (pages, reads, free) = (words[20], words[21], words[11]);
+    (u64::from(pages) << 32 | u64::from(reads), u64::from(faults) << 32 | u64::from(free))
+}
+
 /// A frame ends now.
 pub(super) fn frame() {
     let t = ticks();
-    put(Kind::Frame, "present", (t, t), 0, 0, 0);
+    let (a, b) = if light() { paging() } else { (0, 0) };
+    put(Kind::Frame, "present", (t, t), a, b, 0);
 }
 
 /// Makes the buffers (kept for good: a thread may be about to write).

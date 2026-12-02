@@ -196,6 +196,63 @@ pub fn lds_regions() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LDS_REGIONS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_LDS_LOOPS=1`: where a console wave64 program runs as two host waves
+/// of 32, no group barrier is put before shared-memory accesses at the end of a
+/// loop lanes leave one by one (see `lower.rs`'s `lane_regions`): a thread still in
+/// the loop waited there for threads that stood at another barrier already, and
+/// the meetings after it were out of step. The title's `CS_SortRayTiles` (the
+/// tiles its clouds are gathered in, by class) lost tiles by it where a class has
+/// as many as leave some host waves without any. Off by default. Part of the
+/// translation of such programs ([`splits_lds`]).
+pub fn lds_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LDS_LOOPS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_WAVE_WIDE_FOR=<name>[,<name>..]` (none by default): the programs whose container
+/// names one of these are translated with what `VICTORY_WAVE_WIDE=1` allows all of them (a
+/// console wave run as two host waves, per-lane branches taken by the whole wave at once).
+/// For `CS_TransmissionVolumetrics`: the light scattered in the water, which no other form
+/// translates for a host of 32-lane waves (the driver refused its pipelines, and the title's
+/// two dispatches a frame were left out). Their groups are one console wave, so that the
+/// two halves meet as often as each other.
+pub fn wide_for(container: &[u8]) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let set = std::env::var("VICTORY_WAVE_WIDE_FOR").unwrap_or_default();
+        set.split(',').map(|n| n.trim().as_bytes().to_vec()).filter(|n| !n.is_empty()).collect()
+    });
+    names.iter().any(|name| container.windows(name.len()).any(|w| w == name.as_slice()))
+}
+
+thread_local! {
+    /// The program being translated on this thread is one of [`wide_for`]'s.
+    static WIDE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the container holds a wave64 compute program whose group, of more than
+/// 32 threads, shares memory: one [`lds_loops`] may translate otherwise.
+pub fn splits_lds(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return false;
+    };
+    // (The program's kind, in the part's first dword: 5 compute.)
+    if part.data.get(2..4) != Some(&5u16.to_le_bytes()) {
+        return false;
+    }
+    crate::native_programs(part.data).is_ok_and(|programs| {
+        programs.iter().any(|p| {
+            let crate::native::StageIo::Cs(cs) = &p.io else {
+                return false;
+            };
+            p.wave64 && cs.lds_bytes() > 0 && cs.threads.iter().product::<u32>() > 32
+        })
+    })
+}
+
 /// `VICTORY_RT_CORES=1` with `VICTORY_BVH_BUILDER=1` (off by default): programs
 /// that walk the title's ray-tracing structures ask the host's own ray tracing
 /// for the way instead of testing the boxes (`intersect.rs`). Part of the
@@ -473,6 +530,13 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    WIDE_HERE.set(wide_for(container));
+    let translated = translate_retrying(container);
+    WIDE_HERE.set(false);
+    translated
+}
+
+fn translate_retrying(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -616,7 +680,7 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        let wide_on = WIDE_HERE.get() || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {

@@ -597,7 +597,7 @@ fn made_now(texture: &ID3D12Resource) {
 
 /// Pooled textures made while submissions begun before them may still run:
 /// the submissions begun when each was made.
-static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
+static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64, crate::host::Quick>>> = std::sync::LazyLock::new(Default::default);
 /// The newest of those numbers (nothing to look up once it has finished).
 static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
 

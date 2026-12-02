@@ -4,7 +4,7 @@
 //! write: the executable, the classes of the objects on the way, and that
 //! they agree on where the body is. A title these do not fit has no jumps.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,20 +37,54 @@ const IN_WORLD: usize = 0x70;
 /// world's) and the cell's two numbers, 16 bits each.
 const CELL: f32 = 32.0;
 
+/// Where the executable keeps the place under the cursor of the title's map:
+/// x, y and the ground's height there. It stays as it was once the map is
+/// closed (runs MP2 to MP7 of 1/12).
+const MAP_CURSOR: usize = 0x074e_1780;
+/// How far over the map's ground the player is let down: its height is the
+/// map's own, and the player's was 1.2 to 3 m over it in eight places (runs
+/// MP9 to MP15).
+const OVER_GROUND: f32 = 4.0;
+/// How far a player let down there may fall: to the map's ground, a little
+/// less; or into the sea, where the map has no ground (under 0.5).
+const FALL_MAP: f32 = 3.5;
+const FALL_SEA: f32 = 8.0;
+/// How far one put at a place known from standing there may.
+const FALL: f32 = 6.0;
+
 /// How long a place is written for: a frame of the title's in between puts
 /// back what it read before.
 const WRITE_FOR: Duration = Duration::from_millis(70);
+/// A place this far away is written for so long: the ground there is loaded
+/// meanwhile.
+const FAR: f32 = 400.0;
+const WRITE_FAR: Duration = Duration::from_millis(2500);
+/// One that falls is held for so long: it is at rest by then, and not hurt.
+const WRITE_HOLD: Duration = Duration::from_millis(900);
 
 /// What can be gone to from the start.
-pub(super) const KNOWN: [(&str, Place); 4] = [
+pub(super) const KNOWN: [(&str, Place); 17] = [
     ("Casa do Jason", [-2352.71, -5522.37, 7.1]),
     ("Rua da casa", [-2309.59, -5546.76, 3.4]),
     ("Rodovia", [-2002.48, -5457.76, 5.8]),
     ("Ponte levadiça", [-1532.35, -4486.43, 9.2]),
+    ("Perto da Armas Chuck's", [-2095.52, -5523.27, 5.75]),
+    ("Posto 247 e Marbles", [-2014.64, -5343.08, 6.28]),
+    ("Mercadinho Leonida", [-2798.66, -6291.14, 3.95]),
+    ("Oficina Coastal", [-3089.15, -6604.13, 3.45]),
+    ("Salão Barnacle Beauties", [-3204.99, -6678.86, 3.15]),
+    ("Tatuagem Inked Mermaid", [-2116.12, -5479.61, 5.25]),
+    ("Kahuna", [-2173.49, -5763.25, 4.98]),
+    ("Billie's", [-2387.2, -5856.15, 3.95]),
+    ("Casa do Chinelo", [-2425.13, -5885.87, 3.24]),
+    ("The Wonder Whale", [-2937.62, -6403.19, 4.35]),
+    ("Leroy's", [-3170.41, -6654.28, 6.55]),
+    ("Bar The Rusty Anchor", [-2246.37, -5271.1, 4.08]),
+    ("Parque de Trailers Sunrise", [-3479.25, -4490.31, 2.74]),
 ];
 
 /// Places of the user's own.
-pub(super) const SLOTS: usize = 5;
+pub(super) const SLOTS: usize = 10;
 
 pub(super) fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
     if at < 0x1_0000 || at >> 47 != 0 {
@@ -189,6 +223,14 @@ pub(super) fn here() -> Option<Place> {
     player().map(|p| p.at)
 }
 
+/// The place under the map's cursor, a little over the ground (none: the map
+/// was not opened yet).
+pub(super) fn map_point() -> Option<Place> {
+    let b = read::<12>(title()? + MAP_CURSOR)?;
+    let [x, y, z] = std::array::from_fn(|i| f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]));
+    (plausible([x, y, z]) && (x.abs() > 1.0 || y.abs() > 1.0)).then_some([x, y, z + OVER_GROUND])
+}
+
 /// Where the player was before the last jump.
 static BEFORE: Mutex<Option<Place>> = Mutex::new(None);
 
@@ -254,29 +296,95 @@ fn take_step() {
     set(None);
 }
 
-fn put(p: &Player, to: Place) -> bool {
+fn put(p: &Player, to: Place, hold: Duration) -> bool {
     let (near, far) = (in_cell(to), in_world(to));
-    let until = Instant::now() + WRITE_FOR;
+    let distant = apart(p.at, to) > FAR;
+    let until = Instant::now() + if distant { WRITE_FAR } else { hold };
     let mut all = true;
     while Instant::now() < until {
+        // (Another body since, after a death: not this one's any more.)
+        if distant && player().is_some_and(|now| now.body != p.body) {
+            return false;
+        }
         for (at, bytes) in [(p.body + IN_CELL, &near), (p.owner + IN_CELL, &near), (p.solid + SOLID_IN_CELL, &near), (p.node + IN_WORLD, &far)] {
             all &= write(at, bytes);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(if distant { 8 } else { 1 }));
     }
     all
 }
 
-/// Whether the player is at `to` and stays (it may fall some way).
-fn stays(to: Place) -> bool {
-    [600, 1200].iter().all(|&ms| {
-        std::thread::sleep(Duration::from_millis(ms));
-        here().is_some_and(|n| apart([n[0], n[1], to[2]], to) < 3.0)
-    })
+/// What became of a player put at a place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Landed {
+    There,
+    Away,
+    /// Through the ground.
+    Fell,
 }
+
+/// Whether the player put at `to` stays there (it may fall `fall`).
+fn lands(to: Place, fall: f32) -> Landed {
+    let began = Instant::now();
+    let near = |n: Place| apart([n[0], n[1], to[2]], to) < 3.0;
+    while began.elapsed() < Duration::from_millis(1800) {
+        std::thread::sleep(Duration::from_millis(50));
+        match here() {
+            Some(n) if near(n) && n[2] < to[2] - fall => return Landed::Fell,
+            Some(n) if !near(n) && began.elapsed() > Duration::from_millis(600) => return Landed::Away,
+            _ => {}
+        }
+    }
+    if here().is_some_and(near) { Landed::There } else { Landed::Away }
+}
+
+/// A jump goes so far over its place: the player falls that much, unless the
+/// title is stopped.
+const DROP: f32 = 0.06;
+
+/// A player that fell through the ground (the map's height is under the
+/// world's, or the ground was not loaded yet) is put this much higher at
+/// once, so many times: the longer it falls, the more it is hurt.
+const HIGHER: f32 = 3.0;
+const FALLS: u32 = 4;
+
+/// Whether the player was written to `high` and is still there, not even let
+/// down. The title may be stopped (its map or its pause is on the screen):
+/// it then puts the player back where it was as it goes on (run MP9 of 1/12).
+/// Or that is where the player stands (run MP15).
+fn untouched(high: Place) -> bool {
+    here().is_some_and(|n| apart(n, high) < DROP / 3.0)
+}
+
+/// Waits for a player at `high` to move; whether it did before another jump.
+fn moves_on(high: Place, turn: u32) -> bool {
+    let until = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < until && TURN.load(Relaxed) == turn {
+        std::thread::sleep(Duration::from_millis(100));
+        if !untouched(high) {
+            return here().is_some();
+        }
+    }
+    false
+}
+
+/// The jump asked for last.
+static TURN: AtomicU32 = AtomicU32::new(0);
 
 /// Puts the player at `to`, on a thread of its own; what to say meanwhile.
 pub(super) fn jump(to: Place) -> String {
+    go(to, FALL)
+}
+
+/// The same for the place under the map's cursor.
+pub(super) fn jump_map() -> String {
+    match map_point() {
+        Some(to) => go(to, if to[2] - OVER_GROUND > 0.5 { FALL_MAP } else { FALL_SEA }),
+        None => "Abra o mapa do jogo uma vez antes.".into(),
+    }
+}
+
+fn go(to: Place, fall: f32) -> String {
     static BUSY: Mutex<()> = Mutex::new(());
     if !plausible(to) {
         return "Lugar sem sentido.".into();
@@ -285,9 +393,13 @@ pub(super) fn jump(to: Place) -> String {
         return "Não achei o personagem.".into();
     };
     let _ = std::thread::Builder::new().name("victory-jump".into()).spawn(move || {
-        let Ok(_one) = BUSY.try_lock() else { return };
+        let Ok(one) = BUSY.try_lock() else { return };
+        let mut one = Some(one);
+        let turn = TURN.fetch_add(1, Relaxed) + 1;
         let mut there = false;
-        for (step, still) in TRIES {
+        let mut tries = TRIES.into_iter();
+        let mut again = None;
+        while let Some((step, still)) = again.take().or_else(|| tries.next()) {
             if step {
                 rest(Duration::from_millis(300));
                 take_step();
@@ -301,13 +413,45 @@ pub(super) fn jump(to: Place) -> String {
                 super::menu::say("Não achei o personagem.");
                 return;
             };
-            let written = put(&p, to);
-            there = stays(to);
-            tracing::info!(?from, at = ?p.at, ?to, now = ?here(), step, written, there, "the settings menu: a jump");
+            let mut high = [to[0], to[1], to[2] + DROP];
+            let written = put(&p, high, WRITE_FOR);
+            let mut landed = lands(to, fall);
+            // (One that falls is written to as it is: it never rests.)
+            let mut falls = 0;
+            while landed == Landed::Fell && falls < FALLS {
+                falls += 1;
+                high[2] += HIGHER;
+                let Some(p) = player() else { break };
+                put(&p, high, WRITE_HOLD);
+                landed = lands(high, fall + HIGHER * falls as f32);
+            }
+            there = landed == Landed::There;
+            let held = there && untouched(high);
+            tracing::info!(?from, at = ?p.at, ?to, now = ?here(), step, written, ?landed, falls, held, "the settings menu: a jump");
+            if held {
+                super::menu::say("Pronto. Se o mapa estiver aberto, feche.");
+                *BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
+                drop(one.take());
+                if !moves_on(high, turn) {
+                    return;
+                }
+                let Ok(next) = BUSY.try_lock() else { return };
+                one = Some(next);
+                std::thread::sleep(Duration::from_millis(300));
+                // Back where it was: the same once more.
+                let back = |n: Place| apart(n, from) < 3.0 && apart([n[0], n[1], to[2]], to) >= 3.0;
+                if TURN.load(Relaxed) != turn || !here().is_some_and(back) {
+                    return;
+                }
+                super::menu::say("Indo...");
+                there = false;
+                again = Some((step, still));
+            }
             if there {
                 break;
             }
         }
+        drop(one);
         if there {
             *BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
             super::menu::say("Pronto.");
@@ -323,6 +467,7 @@ pub(super) fn jump(to: Place) -> String {
 /// for a run without hands in a place far from where its save begins.
 #[cfg(feature = "diagnostics")]
 pub(super) fn scripted() {
+    glide_scripted();
     static ASKED: OnceLock<Vec<(f32, Place)>> = OnceLock::new();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     static SINCE: OnceLock<Instant> = OnceLock::new();
@@ -334,6 +479,154 @@ pub(super) fn scripted() {
     NEXT.fetch_add(1, Relaxed);
     let said = jump(to);
     tracing::info!(?to, said, "a jump of the run's script (VICTORY_JUMPS)");
+}
+
+/// A way the player is carried along: from when, how fast, its places and how
+/// far along it each lies.
+#[cfg(any(feature = "diagnostics", test))]
+struct Way {
+    after: f32,
+    speed: f32,
+    places: Vec<(f32, Place)>,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl Way {
+    /// `<s>:<m/s>`, and the file's lines: x, y and z each.
+    fn read(numbers: &str, lines: &str) -> Option<Way> {
+        let (after, speed) = numbers.split_once(':')?;
+        let (after, speed) = (after.trim().parse::<f32>().ok()?, speed.trim().parse::<f32>().ok()?);
+        let mut places: Vec<(f32, Place)> = Vec::new();
+        for line in lines.lines() {
+            let v: Vec<f32> = line.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+            let [x, y, z] = v[..] else { continue };
+            if !plausible([x, y, z]) {
+                return None;
+            }
+            let along = places.last().map_or(0.0, |(along, last)| along + apart(*last, [x, y, z]));
+            places.push((along, [x, y, z]));
+        }
+        (places.len() >= 2 && speed > 0.0 && after >= 0.0).then_some(Way { after, speed, places })
+    }
+
+    /// The place `along` metres on; none past its end.
+    fn at(&self, along: f32) -> Option<Place> {
+        let next = self.places.partition_point(|(a, _)| *a <= along);
+        let ((from, a), (to, b)) = (self.places.get(next.checked_sub(1)?)?, self.places.get(next)?);
+        let part = if to > from { (along - from) / (to - from) } else { 0.0 };
+        Some(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part))
+    }
+}
+
+/// Diagnostics: `VICTORY_GLIDE=<s>:<m/s>:<file>`: from that many seconds after
+/// the world came on the screen the player is carried along the file's places
+/// (a line each: x y z), for a run without hands that streams as a drive does
+/// and is the same every time.
+#[cfg(feature = "diagnostics")]
+fn glide_scripted() {
+    use std::sync::atomic::AtomicBool;
+    static WAY: OnceLock<Option<Way>> = OnceLock::new();
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    static BEGUN: AtomicBool = AtomicBool::new(false);
+    let way = WAY.get_or_init(|| {
+        let text = std::env::var("VICTORY_GLIDE").ok()?;
+        let mut parts = text.splitn(3, ':');
+        let (after, speed, file) = (parts.next()?, parts.next()?, parts.next()?);
+        let way = std::fs::read_to_string(file.trim()).ok().and_then(|lines| Way::read(&format!("{after}:{speed}"), &lines));
+        if way.is_none() {
+            tracing::warn!(text, "VICTORY_GLIDE: not read");
+        }
+        way
+    });
+    let Some(way) = way else { return };
+    if SINCE.get_or_init(Instant::now).elapsed().as_secs_f32() < way.after || BEGUN.swap(true, Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("victory-glide".into()).spawn(move || carry(way));
+}
+
+/// [`read`] and [`write`] without a call of the kernel's. (At a thousand a
+/// second `ReadProcessMemory` and `WriteProcessMemory` had the submitting
+/// thread's `GetWriteWatch` take eight times as long, run MV0.)
+#[cfg(feature = "diagnostics")]
+fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
+    if at < 0x1_0000 || at >> 47 != 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    // SAFETY: room for N bytes; an address nothing is at makes the copy fail.
+    unsafe { crate::safecopy::copy(out.as_mut_ptr(), at as *const u8, N) }.then_some(out)
+}
+
+#[cfg(feature = "diagnostics")]
+fn poke(at: usize, bytes: &[u8; 16]) -> bool {
+    // SAFETY: sixteen bytes to read from; the caller checked what is there,
+    // and an address that cannot be written makes the copy fail.
+    unsafe { crate::safecopy::copy(at as *mut u8, bytes.as_ptr(), 16) }
+}
+
+#[cfg(feature = "diagnostics")]
+fn carry(way: &Way) {
+    if !crate::safecopy::on() {
+        tracing::warn!("VICTORY_GLIDE: no copies that can fail");
+        return;
+    }
+    rest(Duration::from_millis(2100));
+    let (Some(base), Some(mut p)) = (title(), player()) else {
+        tracing::warn!("VICTORY_GLIDE: the player was not found");
+        return;
+    };
+    tracing::info!(from = ?p.at, metres = way.places.last().map(|l| l.0), speed = way.speed, "VICTORY_GLIDE: carried along");
+    let began = Instant::now();
+    let mut last = way.places[0].1;
+    // Looks that found the player where it was put; elsewhere; how far at most.
+    let (mut there, mut away, mut far, mut said) = (0u32, 0u32, 0f32, 0u64);
+    // Looks in a row that found the player elsewhere, and when the title was
+    // last asked anew who the player is: it makes another body of it after a
+    // death (run GC2: the old one was carried to the end, the player stood).
+    let (mut lost, mut sought) = (0u32, Instant::now());
+    while let Some(to) = way.at(began.elapsed().as_secs_f32() * way.speed) {
+        let class = |at: usize| peek::<8>(at).map(|b| u64::from_le_bytes(b) as usize);
+        let gone = class(p.body) != Some(base + BODY_CLASS) || class(p.solid) != Some(base + SOLID_CLASS);
+        if (gone || lost > 50) && sought.elapsed() > Duration::from_millis(500) {
+            sought = Instant::now();
+            if let Some(now) = player() {
+                if now.body != p.body {
+                    tracing::info!(?to, at = ?now.at, "VICTORY_GLIDE: another body");
+                }
+                (p, lost) = (now, 0);
+                continue;
+            }
+        }
+        if gone {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if let Some(now) = peek(p.solid + SOLID_IN_CELL).map(|b| out_of_cell(&b)) {
+            let off = apart(now, last);
+            if off < 1.0 {
+                there += 1;
+                lost = 0;
+            } else {
+                away += 1;
+                lost += 1;
+                far = far.max(off);
+            }
+        }
+        let (near, world) = (in_cell(to), in_world(to));
+        for (at, bytes) in [(p.body + IN_CELL, &near), (p.owner + IN_CELL, &near), (p.solid + SOLID_IN_CELL, &near), (p.node + IN_WORLD, &world)] {
+            poke(at, bytes);
+        }
+        last = to;
+        let seconds = began.elapsed().as_secs() / 10;
+        if seconds != said {
+            said = seconds;
+            tracing::info!(?to, now = ?here(), there, away, far, "VICTORY_GLIDE: on the way");
+            (there, away, far) = (0, 0, 0.0);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    tracing::info!(?last, seconds = began.elapsed().as_secs_f32(), "VICTORY_GLIDE: at its end");
 }
 
 #[cfg(any(feature = "diagnostics", test))]
@@ -351,39 +644,62 @@ fn jumps(text: &str) -> Vec<(f32, Place)> {
 // ---- the user's places ----
 
 /// The file they are kept in, beside the menu's (`lugares.txt`): a line each,
-/// the place's number and x, y, z.
+/// the place's number, x, y, z and, if it has one, its name.
 fn file() -> Option<std::path::PathBuf> {
     Some(std::path::Path::new(&std::env::var_os("VICTORY_MENU_FILE")?).with_file_name("lugares.txt"))
 }
 
-fn parse(text: &str) -> [Option<Place>; SLOTS] {
-    let mut out = [None; SLOTS];
+/// A place of the user's, and its name ("" for none).
+type Slot = Option<(Place, String)>;
+
+fn parse(text: &str) -> [Slot; SLOTS] {
+    let mut out = [const { None }; SLOTS];
     for line in text.lines() {
-        let mut words = line.split_whitespace();
-        let Some(i) = words.next().and_then(|w| w.parse::<usize>().ok()).filter(|i| (1..=SLOTS).contains(i)) else { continue };
-        let v: Vec<f32> = words.filter_map(|w| w.parse().ok()).collect();
-        if let [x, y, z] = v[..]
-            && plausible([x, y, z])
-        {
-            out[i - 1] = Some([x, y, z]);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [number, x, y, z, name @ ..] = &words[..] else { continue };
+        let Some(i) = number.parse::<usize>().ok().filter(|i| (1..=SLOTS).contains(i)) else { continue };
+        let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) else { continue };
+        // (A number more is not a name: such a line says something else.)
+        if plausible([x, y, z]) && name.first().is_none_or(|n| n.parse::<f32>().is_err()) {
+            out[i - 1] = Some(([x, y, z], name.join(" ")));
         }
     }
     out
 }
 
-fn written(places: &[Option<Place>; SLOTS]) -> String {
-    places.iter().enumerate().filter_map(|(i, p)| p.map(|p| format!("{} {:.2} {:.2} {:.2}\r\n", i + 1, p[0], p[1], p[2]))).collect()
+fn written(places: &[Slot; SLOTS]) -> String {
+    let line = |i: usize, p: &Place, name: &str| format!("{} {:.2} {:.2} {:.2} {name}", i + 1, p[0], p[1], p[2]).trim_end().to_string() + "\r\n";
+    places.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|(p, name)| line(i, p, name))).collect()
 }
 
-fn slots() -> std::sync::MutexGuard<'static, [Option<Place>; SLOTS]> {
-    static KEPT: OnceLock<Mutex<[Option<Place>; SLOTS]>> = OnceLock::new();
-    KEPT.get_or_init(|| Mutex::new(file().and_then(|f| std::fs::read_to_string(f).ok()).map_or([None; SLOTS], |t| parse(&t))))
+fn slots() -> std::sync::MutexGuard<'static, [Slot; SLOTS]> {
+    static KEPT: OnceLock<Mutex<[Slot; SLOTS]>> = OnceLock::new();
+    KEPT.get_or_init(|| Mutex::new(file().and_then(|f| std::fs::read_to_string(f).ok()).map_or([const { None }; SLOTS], |t| parse(&t))))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) fn slot(i: usize) -> Option<Place> {
-    slots()[i]
+    slots()[i].as_ref().map(|s| s.0)
+}
+
+/// A place's name, or its number.
+pub(super) fn name(i: usize) -> String {
+    slots()[i].as_ref().map(|s| s.1.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Lugar {}", i + 1))
+}
+
+/// The first place that is not taken.
+pub(super) fn free() -> Option<usize> {
+    slots().iter().position(Option::is_none)
+}
+
+/// Gives a place up.
+pub(super) fn clear(i: usize) {
+    let mut all = slots();
+    all[i] = None;
+    if let Some(f) = file() {
+        let _ = std::fs::write(f, written(&all));
+    }
 }
 
 /// Keeps where the player is; what to say about it.
@@ -394,7 +710,8 @@ pub(super) fn keep(i: usize) -> String {
     // A little over the ground: the title lets it down on it.
     at[2] += 0.25;
     let mut all = slots();
-    all[i] = Some(at);
+    let name = all[i].take().map(|s| s.1).unwrap_or_default();
+    all[i] = Some((at, name));
     tracing::info!(slot = i + 1, ?at, "the settings menu: a place kept");
     match file().map(|f| std::fs::write(f, written(&all))) {
         Some(Ok(())) => "Lugar guardado.".into(),
@@ -443,13 +760,14 @@ mod tests {
     /// The places' file is read back, and what is not a place is passed over.
     #[test]
     fn the_file_is_read_back() {
-        let mut places = [None; SLOTS];
-        places[0] = Some([1.25, -2.5, 3.0]);
-        places[4] = Some([-2352.71, -5522.37, 7.1]);
+        let mut places = [const { None }; SLOTS];
+        places[0] = Some(([1.25, -2.5, 3.0], String::new()));
+        places[4] = Some(([-2352.71, -5522.37, 7.1], "Casa da praia".to_string()));
         assert_eq!(parse(&written(&places)), places);
-        let odd = parse("9 1 2 3\n0 1 2 3\n2 1 2\n3 a b c\n4 1e9 0 0\n1 5 6 7 8\n2 5 6 7\n");
-        assert_eq!(odd, [None, Some([5.0, 6.0, 7.0]), None, None, None]);
-        assert_eq!(parse(""), [None; SLOTS]);
+        let odd = parse("99 1 2 3\n0 1 2 3\n2 1 2\n3 a b c\n4 1e9 0 0\n1 5 6 7 8\n2 5 6 7\n");
+        assert!(odd.iter().enumerate().all(|(i, s)| s.is_some() == (i == 1)), "{odd:?}");
+        assert_eq!(odd[1], Some(([5.0, 6.0, 7.0], String::new())));
+        assert!(parse("").iter().all(Option::is_none));
     }
 
     /// A script of jumps: seconds and a place each; what is not one is passed over.
@@ -459,6 +777,18 @@ mod tests {
         assert_eq!(jumps(" 5:1:2:3 , 60.5: 4:5:6"), [(5.0, [1.0, 2.0, 3.0]), (60.5, [4.0, 5.0, 6.0])]);
         assert!(jumps("").is_empty());
         assert_eq!(jumps("x:1:2:3,5:1:2,-1:1:2:3,5:1e9:0:0,5:1:2:3:4,7:1:2:3"), [(7.0, [1.0, 2.0, 3.0])]);
+    }
+
+    /// A way is read, and its places lie where they should along it.
+    #[test]
+    fn a_way_is_read_and_followed() {
+        let way = Way::read("5:20", "0 0 0\n10 0 0\n\n10 10 5\n").unwrap();
+        assert_eq!((way.after, way.speed, way.places.len()), (5.0, 20.0, 3));
+        assert_eq!(way.at(0.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(way.at(5.0), Some([5.0, 0.0, 0.0]));
+        assert!(apart(way.at(10.0 + 125f32.sqrt() / 2.0).unwrap(), [10.0, 5.0, 2.5]) < 0.01);
+        assert_eq!(way.at(100.0), None);
+        assert!(Way::read("5:0", "0 0 0\n1 1 1").is_none() && Way::read("5:20", "0 0 0").is_none() && Way::read("x", "").is_none());
     }
 
     /// No title in a test: nothing is read and nothing is written.

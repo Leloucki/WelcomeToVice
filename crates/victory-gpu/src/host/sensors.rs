@@ -1,5 +1,5 @@
-//! Diagnostics: what the panel (`panel.rs`) shows of the PC, read on a
-//! thread of its own twice a second, never on the submitting thread, which
+//! What the numbers on the picture (`menu/hud.rs`; for tests `panel.rs`) show
+//! of the PC, read on a thread of its own twice a second, never on the submitting thread, which
 //! only stores each frame's time and copies the last reading.
 //!
 //! - The frames of the last minute: their mean, median and 1% low (1000 over
@@ -42,6 +42,13 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 pub(super) fn frame(ms: f64) {
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     FRAMES[(n % TIMES as u64) as usize].store((ms as f32).to_bits(), Ordering::Relaxed);
+}
+
+/// The last `most` frames' times, the oldest first.
+pub(super) fn recent(most: usize) -> Vec<f32> {
+    let n = COUNT.load(Ordering::Relaxed);
+    let from = n.saturating_sub(most.min(TIMES) as u64);
+    (from..n).map(|i| f32::from_bits(FRAMES[(i % TIMES as u64) as usize].load(Ordering::Relaxed))).collect()
 }
 
 /// The last reading; the thread starts with the first call.
