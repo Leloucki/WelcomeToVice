@@ -33,6 +33,8 @@ rem RT vazio pulado ~ 0;1 ~ Sem ray tracing, os programas vazios dele não rodam
 set VICTORY_RT_RESOLVE_SKIP=1
 rem Nuvens inteiras ~ 0;1 ~ Os blocos que faltavam nas nuvens. Mudar refaz os shaders.
 set VICTORY_LDS_LOOPS=1
+rem Debaixo da água ~ ;CS_TransmissionVolumetricsSubmerged ~ A luz de debaixo da água, que a placa recusava, traduzida de outro jeito: o fundo deixa de ficar preto (ainda pode piscar preto). Vazio: como era. Mudar refaz os shaders.
+set VICTORY_WAVE_WIDE_FOR=CS_TransmissionVolumetricsSubmerged
 rem Passos pulados ~ none;1f69e52b2cb228b9,0908c3a85098c08c ~ O padrão pula as nuvens volumétricas (céu limpo). none: não pula nada.
 set VICTORY_SKIP_PIPELINES=1f69e52b2cb228b9,0908c3a85098c08c
 rem Textura que espera ~ 0;1 ~ Cinza, e não preta, enquanto não há memória para ela.
