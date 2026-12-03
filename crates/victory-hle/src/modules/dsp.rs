@@ -9,11 +9,8 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed: the hardware takes impulse
-//! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! Mono 1024-frame convolutions are computed on the CPU. Other transforms
+//! remain silent. Set `VICTORY_DSP_CONVOLVE=0` to disable convolution.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -23,6 +20,24 @@ use std::sync::Mutex;
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+mod convolve;
+
+fn convolve_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+fn gain() -> f32 {
+    static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *GAIN.get_or_init(|| {
+        std::env::var("VICTORY_DSP_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(2.0)
+    })
+}
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -62,6 +77,7 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
+    convolver: Option<convolve::Convolver>,
 }
 
 /// One block of work.
@@ -148,6 +164,25 @@ pub extern "system" fn XDspActivate(
         return E_INVALIDARG;
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
+    let (ir, ir_floats) = (desc.ir, desc.ir_floats as usize);
+    let convolver = if convolve_on()
+        && kind == CONVOLUTION
+        && channels == 1
+        && frames == 0x400
+        && !ir.is_null()
+        && ir.is_aligned()
+        && ir_floats > 0
+        && ir_floats <= convolve::MAX_IR_FLOATS
+        && ir_floats % 2048 == 0
+        && (ir as usize)
+            .checked_add(ir_floats * std::mem::size_of::<f32>())
+            .is_some()
+    {
+        // SAFETY: the title owns the declared readable impulse-response buffer.
+        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats) })
+    } else {
+        None
+    };
     tracing::debug!(
         kind,
         options,
@@ -174,6 +209,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
+        convolver,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -195,7 +231,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once, computing supported convolutions.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -206,8 +242,19 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
-    if !command.output.is_null() {
-        let samples = (stream.frames * stream.channels) as usize;
+    let samples = (stream.frames * stream.channels) as usize;
+    if !command.output.is_null()
+        && !command.input.is_null()
+        && let Some(convolver) = stream.convolver.as_mut()
+    {
+        // Copy before borrowing output: the title buffers may overlap.
+        let mut input = [0.0f32; 0x400];
+        // SAFETY: the title supplies a block of 1024 readable samples.
+        unsafe { std::ptr::copy_nonoverlapping(command.input, input.as_mut_ptr(), input.len()) };
+        // SAFETY: the title supplies a writable output block; input is owned separately.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+        convolver.process(&input, output, command.gains[0] * gain());
+    } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
@@ -243,6 +290,47 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mono_convolution_accepts_overlapping_buffers_and_completes() {
+        let mut base = vec![0u8; 0x10000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10000, 1, 1, 1, &mut dsp),
+            S_OK
+        );
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 1024,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // Exercise the DSP path independently of process-wide environment settings.
+        unsafe {
+            (*stream).convolver = convolve::Convolver::new(&ir);
+        }
+        let mut buffer: Vec<f32> = (0..1025).map(|n| (n % 7) as f32 / 7.0).collect();
+        let original = buffer.clone();
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: buffer.as_ptr(),
+            output: unsafe { buffer.as_mut_ptr().add(1) },
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for n in 2..1024 {
+            assert!((buffer[n + 1] - original[n - 2] * 0.5 * gain()).abs() < 1e-4);
+        }
+        assert_eq!(unsafe { (*status).completed }, ticket);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
