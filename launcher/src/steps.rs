@@ -44,8 +44,6 @@ const SDK_FILES: [&str; 20] = [
     "bin/x64/sl.pcl.dll",
     "bin/x64/sl.reflex.dll",
 ];
-/// Microsoft's installer of the Visual C++ runtime (x64), its newest.
-const VC_FROM: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
 /// What Windows ought to have to give, RAM and paging file, in GB.
 pub const COMMIT: f64 = 56.0;
 
@@ -421,7 +419,6 @@ impl Worker {
                 None => self.say(Kind::Plain, "DLSS não instalado (opcional; página Instalar)."),
             }
         }
-        let fine = self.vc_runtime(true) && fine;
         let (ram, commit) = pc::memory();
         self.say(Kind::Plain, format!("Memória: {ram:.0} GB de RAM, {commit:.0} GB com o arquivo de paginação."));
         if commit < COMMIT {
@@ -463,80 +460,6 @@ impl Worker {
         }
         self.say(Kind::Good, "Ferramentas de compilação MSVC instaladas.");
         true
-    }
-
-    /// The Visual C++ runtime (x64) the engine needs, and DLSS when it is on, repaired by Microsoft's installer
-    /// once the player said yes; whether it is whole. `told`: say so also when it is.
-    fn vc_runtime(&self, told: bool) -> bool {
-        let dlss = self.ctx.all.contains_key("VICTORY_STREAMLINE_DIR");
-        let faults = pc::vc_runtime_faults(dlss);
-        if faults.is_empty() {
-            if told {
-                let version = pc::vc_runtime_version().map(|v| format!(" {v}")).unwrap_or_default();
-                self.say(Kind::Good, format!("Visual C++ x64{version} em ordem."));
-            }
-            return true;
-        }
-        let without = if dlss { "o DLSS não carrega e o jogo fica com a tela preta" } else { "o jogo não abre" };
-        self.say(Kind::Bad, format!("O Visual C++ x64 do Windows está quebrado: {}. Sem ele {without}.", faults.join(", ")));
-        let asked = format!(
-            "O Visual C++ x64 do Windows está quebrado:\n\n{}\n\nSem ele {without}.\n\nReparar agora? O instalador vem da \
-             própria Microsoft ({}) e o Windows vai pedir permissão de administrador.",
-            faults.join("\n"),
-            VC_FROM.trim_start_matches("https://")
-        );
-        let manual = format!("Repare o Visual C++ 2015-2022 x64 com o instalador da Microsoft: {VC_FROM}");
-        if !self.shared.ask(&asked) {
-            return self.bad(manual);
-        }
-        match self.repair_vc() {
-            Ok(true) => return self.bad("Reinicie o PC para terminar o reparo do Visual C++ e abra o launcher de novo."),
-            Ok(false) => {}
-            Err(why) => return self.bad(format!("{why} {manual}")),
-        }
-        let left = pc::vc_runtime_faults(dlss);
-        if !left.is_empty() {
-            return self.bad(format!(
-                "Depois do reparo continua: {}. Algum programa pôs essas bibliotecas no System32; \
-                 desinstale o Visual C++ 2015-2022 x64 em Aplicativos e instale de novo.",
-                left.join(", ")
-            ));
-        }
-        self.say(Kind::Good, "Visual C++ x64 reparado.");
-        true
-    }
-
-    /// Microsoft's installer of the runtime, downloaded, checked and run: a repair of the version registered, or
-    /// the newest over it. Whether Windows must restart to finish.
-    fn repair_vc(&self) -> Result<bool, String> {
-        let state = &self.ctx.state_dir;
-        std::fs::create_dir_all(state).map_err(|e| format!("Não consegui gravar {}: {e}.", state.display()))?;
-        let exe = state.join("vc_redist.x64.exe");
-        let _ = std::fs::remove_file(&exe);
-        let to = exe.display().to_string();
-        let args = ["-fL", "--proto", "=https", "--proto-redir", "=https", "-sS", "--retry", "3", "-o", &to, VC_FROM];
-        if !self.run(&pc::system("curl.exe"), &args, &BTreeMap::new()) {
-            let _ = std::fs::remove_file(&exe);
-            return Err("O instalador não baixou.".into());
-        }
-        if !pc::signed(&exe) {
-            let _ = std::fs::remove_file(&exe);
-            return Err("O instalador baixado não tem a assinatura válida e foi apagado.".into());
-        }
-        // (`/repair` only puts back the version it is; another one registered is gone over with `/install`.)
-        let three = |v: &str| v.split('.').take(3).map(|p| p.trim_start_matches('0').to_owned()).collect::<Vec<_>>();
-        let same = pc::vc_runtime_version().zip(pc::file_version(&exe)).is_some_and(|(had, got)| three(&had) == three(&got));
-        let mode = if same { "/repair" } else { "/install" };
-        self.say(Kind::Dim, format!("> vc_redist.x64.exe {mode} /passive /norestart"));
-        let status = Command::new(&exe).args([mode, "/passive", "/norestart"]).status();
-        let _ = std::fs::remove_file(&exe);
-        match status.map(|s| s.code()) {
-            Ok(Some(0)) => Ok(false),
-            Ok(Some(3010)) => Ok(true),
-            Ok(Some(1602)) => Err("O reparo foi cancelado.".into()),
-            Ok(code) => Err(format!("O instalador terminou com o código {}.", code.unwrap_or(-1))),
-            Err(e) => Err(format!("O instalador não abriu: {e}.")),
-        }
     }
 
     /// NVIDIA's Streamline SDK, from NVIDIA to the player's own folder, once the player said yes.
@@ -711,7 +634,7 @@ impl Worker {
     }
 
     fn play(&mut self) -> bool {
-        if !self.ready() || !self.built() || !self.free() || !self.vc_runtime(false) {
+        if !self.ready() || !self.built() || !self.free() {
             return false;
         }
         if !self.ctx.known() {

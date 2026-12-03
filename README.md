@@ -148,7 +148,7 @@ Na página **Jogar**, clique em **Preparar tudo**. O launcher faz, nesta ordem:
 
 | Etapa | O que faz | Quanto leva |
 |---|---|---|
-| Verificar o PC | Confere o passo 3 e o Visual C++ do Windows, e oferece instalar ou reparar o que faltou | Segundos |
+| Verificar o PC | Confere o passo 3 e oferece instalar o que faltou | Segundos |
 | Compilar | Gera o programa a partir do código | Alguns minutos na primeira vez |
 | Shaders | Traduz os shaders da sua cópia | Uns 10 minutos |
 | Pipelines | Só a partir da segunda vez, depois de você jogar | Varia |
@@ -170,17 +170,16 @@ e é isso que evita engasgos na próxima. Esse passo se liga e desliga em
 
 A página **Início** mostra o que há de novo:
 
-| Cartão | O que mostra |
+| Linha | O que mostra |
 |---|---|
-| Novidades | A última versão publicada e as notas dela, com a etiqueta "instalada" quando é a desta pasta. Quando há uma nova, aparece o botão **Atualizar para…**; **Todas** abre a página de Releases |
-| Este PC: Driver da placa | O seu driver e o mais novo da NVIDIA para a sua placa. O botão abre a página dele |
-| Este PC: Ferramentas | As versões do Rust e das Build Tools. **Atualizar** usa o rustup e o winget |
-| Este PC: DLSS | A versão do Streamline e do DLSS, ou **Instalar** se faltar |
+| Versão | A desta pasta e a última publicada aqui. Quando há uma nova, o botão **Atualizar** se acende |
+| Driver da placa | O seu driver e o mais novo da NVIDIA para a sua placa. **Baixar** abre a página dele |
+| Ferramentas | As versões do Rust e das Build Tools. **Atualizar** usa o rustup e o winget |
+| DLSS | A versão do Streamline e do DLSS, ou **Instalar** se faltar |
+| Novidades | As notas das últimas versões. **Todas** abre a página de Releases |
+| Feito aqui | O histórico do que foi instalado e atualizado neste PC |
 
-O histórico do que foi instalado e atualizado neste PC ("Feito aqui") fica no
-cartão Novidades e no alto da página **Registro**.
-
-Quando você clica em **Atualizar para…**, o launcher:
+Quando você clica em **Atualizar**, o launcher:
 
 - troca só os arquivos do projeto que mudaram e tira os que saíram da versão;
 - não mexe no que é seu: o `victory.toml`, as suas mudanças de ajustes, o
@@ -204,7 +203,6 @@ Daí em diante é só abrir o launcher e clicar em **Jogar**.
 | Quando | O que fazer |
 |---|---|
 | Atualizou o driver da placa | **Preparar > Pipelines usadas** |
-| Tela preta com o DLSS ligado | **Preparar > Verificar o PC**. Se o Visual C++ do Windows estiver quebrado (uma DLL de 32 bits no lugar da de 64), o launcher diz qual é e oferece o reparo pelo instalador da Microsoft. Ele confere isso também antes de abrir o jogo |
 | Passou por lugares novos e engasgou | Nada, se **Depois de jogar** estiver ligado. Se não estiver, **Preparar > Pipelines usadas** |
 | Atualizou o projeto | O launcher já compila sozinho. Se algo aparecer "a preparar", **Preparar > Tudo, na ordem** |
 | "Shaders" voltou a aparecer "a preparar" | **Preparar > Preparar os shaders** |
